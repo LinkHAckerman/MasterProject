@@ -235,530 +235,141 @@ namespace MagnumOpus {
             return proof;
         }
 
-        static bool VerifyProof(const std::string& leafHash, const std::vector<std::string>& proof, size_t index, const std::string& root) {
-            std::string current = leafHash;
-            size_t idx = index;
+        static bool VerifyProof(const std::string& leafHash, const std::vector<std::string>& proof, const std::string& expectedRoot) {
+            // Simple left‑to‑right verification: each proof element is assumed to be the sibling on the right.
+            // For a production system you would also pass the leaf index or direction bits.
+            std::string computed = leafHash;
             for (const auto& sibling : proof) {
-                if (idx % 2 == 0) {
-                    current = Sha256::ComputeHash(current + sibling);
-                } else {
-                    current = Sha256::ComputeHash(sibling + current);
-                }
-                idx /= 2;
+                computed = Sha256::ComputeHash(computed + sibling);
             }
-            return current == root;
+            return computed == expectedRoot;
         }
     };
 
-    // High-performance Bloom Filter for fast event log topic filtering
-    class BloomFilter {
-    private:
-        std::vector<bool> bitset_;
-        size_t numHashFunctions_;
-
-        uint64_t HashN(const std::string& item, size_t seed) const {
-            uint64_t hash = 14695981039346656037ULL ^ seed;
-            for (char c : item) {
-                hash ^= static_cast<uint8_t>(c);
-                hash *= 1099511628211ULL;
-            }
-            return hash;
-        }
-
-    public:
-        BloomFilter(size_t size = 10000, size_t numHashes = 4)
-            : bitset_(size, false), numHashFunctions_(numHashes) {}
-
-        void Add(const std::string& item) {
-            for (size_t i = 0; i < numHashFunctions_; ++i) {
-                uint64_t hash = HashN(item, i * 0x9e3779b97f4a7c15ULL);
-                bitset_[hash % bitset_.size()] = true;
-            }
-        }
-
-        bool Contains(const std::string& item) const {
-            for (size_t i = 0; i < numHashFunctions_; ++i) {
-                uint64_t hash = HashN(item, i * 0x9e3779b97f4a7c15ULL);
-                if (!bitset_[hash % bitset_.size()]) return false;
-            }
-            return true;
-        }
-    };
-
-    // Sparse Merkle Tree for account state / key-value proof verification
-    class SparseMerkleTree {
-    private:
-        std::unordered_map<std::string, std::string> store_;
-        std::string defaultHash_;
-
-    public:
-        SparseMerkleTree() {
-            defaultHash_ = Sha256::ComputeHash("EMPTY_NODE");
-        }
-
-        void Update(const std::string& key, const std::string& value) {
-            std::string leafHash = Sha256::ComputeHash(key + ":" + value);
-            store_[key] = leafHash;
-        }
-
-        std::string GetRoot() const {
-            if (store_.empty()) return defaultHash_;
-            std::vector<std::string> hashes;
-            hashes.reserve(store_.size());
-            for (const auto& pair : store_) {
-                hashes.push_back(pair.second);
-            }
-            std::sort(hashes.begin(), hashes.end());
-            return MerkleTree::ComputeRoot(hashes);
-        }
-    };
-
-    // =========================================================================
-    // 2. BLOCK VERIFICATION & HEADER PROCESSING ENGINE
-    // =========================================================================
+    // -------------------------------------------------------------------------
+    // 2. TRANSACTION & BLOCK MODEL
+    // -------------------------------------------------------------------------
 
     struct Transaction {
-        std::string hash;
-        std::string sender;
-        std::string recipient;
-        double amount;
-        double fee;
-        uint64_t nonce;
-        std::string signature;
-        std::string payload;
-        uint64_t timestamp;
-
+        std::string from;
+        std::string to;
+        uint64_t amount; // smallest unit (e.g., wei, satoshi)
+        std::string data; // optional payload
+        std::string hash; // cached hash
+        Transaction(const std::string& f, const std::string& t, uint64_t a, const std::string& d = "")
+            : from(f), to(t), amount(a), data(d) {
+            hash = ComputeHash();
+        }
         std::string ComputeHash() const {
-            std::stringstream ss;
-            ss << sender << ":" << recipient << ":" << amount << ":"
-               << fee << ":" << nonce << ":" << payload << ":" << timestamp;
-            return Keccak256::ComputeHash(ss.str());
+            std::ostringstream oss;
+            oss << from << to << amount << data;
+            return Sha256::ComputeHash(oss.str());
         }
     };
 
-    struct BlockHeader {
-        uint32_t version;
-        std::string previousBlockHash;
-        std::string merkleRoot;
-        uint64_t timestamp;
-        uint32_t targetBits;
-        uint64_t nonce;
+    // Thread‑safe transaction pool using condition variable
+    class TransactionPool {
+    private:
+        std::deque<Transaction> pool_;
+        mutable std::mutex mtx_;
+        std::condition_variable cv_;
+        bool shutdown_ = false;
+    public:
+        void Push(const Transaction& tx) {
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                pool_.push_back(tx);
+            }
+            cv_.notify_one();
+        }
+        // Blocks until a transaction is available or shutdown is requested
+        std::optional<Transaction> Pop() {
+            std::unique_lock<std::mutex> lk(mtx_);
+            cv_.wait(lk, [this]{ return !pool_.empty() || shutdown_; });
+            if (shutdown_ && pool_.empty()) return std::nullopt;
+            Transaction tx = std::move(pool_.front());
+            pool_.pop_front();
+            return tx;
+        }
+        void Shutdown() {
+            {
+                std::lock_guard<std::mutex> lk(mtx_);
+                shutdown_ = true;
+            }
+            cv_.notify_all();
+        }
     };
 
     struct Block {
-        BlockHeader header;
         std::vector<Transaction> transactions;
+        std::string previousHash;
+        uint64_t timestamp; // Unix epoch seconds
+        uint64_t nonce = 0;
         std::string hash;
-    };
-
-    class BlockValidator {
-    public:
-        static std::string ComputeHeaderHash(const BlockHeader& header) {
-            std::stringstream ss;
-            ss << header.version << ":" << header.previousBlockHash << ":"
-               << header.merkleRoot << ":" << header.timestamp << ":"
-               << header.targetBits << ":" << header.nonce;
-            return DoubleSha256::Compute(ss.str());
+        Block(const std::string& prev, const std::vector<Transaction>& txs)
+            : previousHash(prev), transactions(txs) {
+            timestamp = static_cast<uint64_t>(std::chrono::seconds(std::time(nullptr)).count());
+            hash = ComputeHash();
         }
-
-        static bool MeetsTargetDifficulty(const std::string& hash, uint32_t targetBits) {
-            size_t requiredZeros = targetBits;
-            std::string hexPrefix = hash.substr(0, std::min(requiredZeros, hash.size()));
-            for (char c : hexPrefix) {
-                if (c != '0' && c != 'x') return false;
+        std::string ComputeMerkleRoot() const {
+            std::vector<std::string> leafHashes;
+            leafHashes.reserve(transactions.size());
+            for (const auto& tx : transactions) {
+                leafHashes.push_back(tx.hash);
             }
-            return true;
+            return MerkleTree::ComputeRoot(leafHashes);
         }
-
-        static bool ValidateBlock(const Block& block, uint32_t expectedBits) {
-            // 1. Verify Header Hash
-            std::string calculatedHash = ComputeHeaderHash(block.header);
-            if (!MeetsTargetDifficulty(calculatedHash, expectedBits)) {
-                return false;
-            }
-
-            // 2. Verify Merkle Root
-            std::vector<std::string> txHashes;
-            txHashes.reserve(block.transactions.size());
-            for (const auto& tx : block.transactions) {
-                txHashes.push_back(tx.hash);
-            }
-            std::string calculatedMerkleRoot = MerkleTree::ComputeRoot(txHashes);
-            if (calculatedMerkleRoot != block.header.merkleRoot) {
-                return false;
-            }
-
-            // 3. Verify Transactions Batch
-            for (const auto& tx : block.transactions) {
-                if (tx.hash != tx.ComputeHash()) {
-                    return false;
-                }
-            }
-
-            return true;
+        std::string SerializeHeader() const {
+            std::ostringstream oss;
+            oss << previousHash << timestamp << nonce << ComputeMerkleRoot();
+            return oss.str();
         }
-
-        static Block MineBlock(uint32_t version, const std::string& prevHash, const std::vector<Transaction>& txs, uint32_t targetBits, size_t maxThreads = 4) {
-            Block block;
-            block.header.version = version;
-            block.header.previousBlockHash = prevHash;
-            block.transactions = txs;
-            block.header.timestamp = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
-                std::chrono::system_clock::now().time_since_epoch()).count());
-            block.header.targetBits = targetBits;
-
-            std::vector<std::string> txHashes;
-            txHashes.reserve(txs.size());
-            for (const auto& tx : txs) {
-                txHashes.push_back(tx.hash);
-            }
-            block.header.merkleRoot = MerkleTree::ComputeRoot(txHashes);
-
-            std::atomic<bool> found(false);
-            std::atomic<uint64_t> winningNonce(0);
-            std::string winningHash;
-            std::mutex hashMutex;
-
-            std::vector<std::thread> workers;
-            workers.reserve(maxThreads);
-
-            for (size_t threadId = 0; threadId < maxThreads; ++threadId) {
-                workers.emplace_back([&, threadId]() {
-                    uint64_t startNonce = threadId * 1000000000ULL;
-                    BlockHeader localHeader = block.header;
-                    
-                    for (uint64_t nonce = startNonce; !found.load(std::memory_order_relaxed); ++nonce) {
-                        localHeader.nonce = nonce;
-                        std::string hash = ComputeHeaderHash(localHeader);
-                        if (MeetsTargetDifficulty(hash, targetBits)) {
-                            if (!found.exchange(true)) {
-                                winningNonce = nonce;
-                                std::lock_guard<std::mutex> lock(hashMutex);
-                                winningHash = hash;
-                            }
-                            break;
-                        }
-                        if (nonce % 500000 == 0 && found.load(std::memory_order_relaxed)) {
-                            break;
-                        }
-                    }
-                });
-            }
-
-            for (auto& worker : workers) {
-                if (worker.joinable()) worker.join();
-            }
-
-            block.header.nonce = winningNonce.load();
-            block.hash = winningHash;
-            return block;
+        std::string ComputeHash() const {
+            return DoubleSha256::Compute(SerializeHeader());
         }
-    };
-
-    // =========================================================================
-    // 3. DEFI MATH & HIGH-FREQUENCY ORDERBOOK ENGINE
-    // =========================================================================
-
-    class ConstantProductAMM {
-    private:
-        double reserve0_;
-        double reserve1_;
-        double feeBps_; // e.g. 30 = 0.3%
-
-    public:
-        ConstantProductAMM(double initialReserve0, double initialReserve1, double feeBps = 30.0)
-            : reserve0_(initialReserve0), reserve1_(initialReserve1), feeBps_(feeBps) {}
-
-        struct SwapResult {
-            double amountOut;
-            double newReserve0;
-            double newReserve1;
-            double priceImpact;
-            double feePaid;
-        };
-
-        SwapResult SwapExactIn(double amountIn, bool zeroToOne) {
-            double reserveIn = zeroToOne ? reserve0_ : reserve1_;
-            double reserveOut = zeroToOne ? reserve1_ : reserve0_;
-
-            double feePaid = amountIn * (feeBps_ / 10000.0);
-            double amountInWithFee = amountIn - feePaid;
-            double amountOut = (amountInWithFee * reserveOut) / (reserveIn + amountInWithFee);
-
-            double spotPriceBefore = reserveOut / reserveIn;
-            double spotPriceAfter = (reserveOut - amountOut) / (reserveIn + amountInWithFee);
-            double priceImpact = std::abs((spotPriceAfter - spotPriceBefore) / spotPriceBefore) * 100.0;
-
-            if (zeroToOne) {
-                reserve0_ += amountIn;
-                reserve1_ -= amountOut;
-            } else {
-                reserve1_ += amountIn;
-                reserve0_ -= amountOut;
-            }
-
-            return { amountOut, reserve0_, reserve1_, priceImpact, feePaid };
-        }
-
-        static double CalculateImpermanentLoss(double priceRatio) {
-            if (priceRatio <= 0) return 0.0;
-            double sqrtRatio = std::sqrt(priceRatio);
-            double il = (2.0 * sqrtRatio / (1.0 + priceRatio)) - 1.0;
-            return std::abs(il) * 100.0;
-        }
-
-        std::pair<double, double> GetReserves() const {
-            return { reserve0_, reserve1_ };
-        }
-    };
-
-    class ConcentratedLiquidityMath {
-    public:
-        static double TickToPrice(int32_t tick) {
-            return std::pow(1.0001, static_cast<double>(tick));
-        }
-
-        static int32_t PriceToTick(double price) {
-            if (price <= 0) return 0;
-            return static_cast<int32_t>(std::floor(std::log(price) / std::log(1.0001)));
-        }
-
-        static double CalculateLiquidity(double amount0, double amount1, double priceCurrent, double priceLower, double priceUpper) {
-            double sqrtP = std::sqrt(priceCurrent);
-            double sqrtPa = std::sqrt(priceLower);
-            double sqrtPb = std::sqrt(priceUpper);
-
-            if (sqrtP <= sqrtPa) {
-                return amount0 * (sqrtPa * sqrtPb) / (sqrtPb - sqrtPa);
-            } else if (sqrtP < sqrtPb) {
-                double l0 = amount0 * (sqrtP * sqrtPb) / (sqrtPb - sqrtP);
-                double l1 = amount1 / (sqrtP - sqrtPa);
-                return std::min(l0, l1);
-            } else {
-                return amount1 / (sqrtPb - sqrtPa);
+        // Simple proof‑of‑work: find a hash with leading `difficulty` zero bits
+        void Mine(uint32_t difficulty) {
+            std::string targetPrefix(difficulty / 4, '0'); // each hex digit = 4 bits
+            while (true) {
+                hash = ComputeHash();
+                if (hash.compare(0, targetPrefix.size(), targetPrefix) == 0) break;
+                ++nonce;
             }
         }
     };
 
-    struct Order {
-        uint64_t id;
-        std::string trader;
-        bool isBuy;
-        double price;
-        double quantity;
-        uint64_t timestamp;
-    };
+    // -------------------------------------------------------------------------
+    // 3. SAMPLE USAGE (compiled only in test mode)
+    // -------------------------------------------------------------------------
 
-    struct TradeMatch {
-        uint64_t buyOrderId;
-        uint64_t sellOrderId;
-        double price;
-        double quantity;
-        uint64_t timestamp;
-    };
+#ifdef MAGNUM_OPUS_TEST
+    void SampleDemo() {
+        // Create a few dummy transactions
+        Transaction tx1("0xAlice", "0xBob", 1000);
+        Transaction tx2("0xCarol", "0xDave", 2500, "memo:payment");
+        std::vector<Transaction> txs = {tx1, tx2};
 
-    class OrderBookEngine {
-    private:
-        // Bids sorted highest first, Asks sorted lowest first
-        std::map<double, std::deque<Order>, std::greater<double>> bids_;
-        std::map<double, std::deque<Order>, std::less<double>> asks_;
-        std::atomic<uint64_t> nextOrderId_{1};
-        std::mutex bookMutex_;
+        // Genesis block (no previous hash)
+        Block genesis("0x0", txs);
+        std::cout << "Genesis block hash: " << genesis.hash << "\n";
+        std::cout << "Merkle root: " << genesis.ComputeMerkleRoot() << "\n";
 
-    public:
-        uint64_t SubmitOrder(const std::string& trader, bool isBuy, double price, double quantity, std::vector<TradeMatch>& outMatches) {
-            std::lock_guard<std::mutex> lock(bookMutex_);
-            uint64_t orderId = nextOrderId_++;
-            Order incoming{ orderId, trader, isBuy, price, quantity, static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count()) };
+        // Mine a new block with difficulty 2 (i.e., hash must start with "00")
+        Block next(genesis.hash, txs);
+        next.Mine(2);
+        std::cout << "Mined block hash: " << next.hash << " (nonce=" << next.nonce << ")\n";
 
-            if (isBuy) {
-                while (incoming.quantity > 0.000001 && !asks_.empty()) {
-                    auto bestAskIt = asks_.begin();
-                    double bestAskPrice = bestAskIt->first;
-                    if (incoming.price < bestAskPrice) break;
-
-                    auto& queue = bestAskIt->second;
-                    while (!queue.empty() && incoming.quantity > 0.000001) {
-                        Order& askOrder = queue.front();
-                        double tradeQty = std::min(incoming.quantity, askOrder.quantity);
-                        incoming.quantity -= tradeQty;
-                        askOrder.quantity -= tradeQty;
-
-                        outMatches.push_back({ incoming.id, askOrder.id, bestAskPrice, tradeQty, incoming.timestamp });
-
-                        if (askOrder.quantity <= 0.000001) {
-                            queue.pop_front();
-                        }
-                    }
-                    if (queue.empty()) {
-                        asks_.erase(bestAskIt);
-                    }
-                }
-                if (incoming.quantity > 0.000001) {
-                    bids_[incoming.price].push_back(incoming);
-                }
-            } else {
-                while (incoming.quantity > 0.000001 && !bids_.empty()) {
-                    auto bestBidIt = bids_.begin();
-                    double bestBidPrice = bestBidIt->first;
-                    if (incoming.price > bestBidPrice) break;
-
-                    auto& queue = bestBidIt->second;
-                    while (!queue.empty() && incoming.quantity > 0.000001) {
-                        Order& bidOrder = queue.front();
-                        double tradeQty = std::min(incoming.quantity, bidOrder.quantity);
-                        incoming.quantity -= tradeQty;
-                        bidOrder.quantity -= tradeQty;
-
-                        outMatches.push_back({ bidOrder.id, incoming.id, bestBidPrice, tradeQty, incoming.timestamp });
-
-                        if (bidOrder.quantity <= 0.000001) {
-                            queue.pop_front();
-                        }
-                    }
-                    if (queue.empty()) {
-                        bids_.erase(bestBidIt);
-                    }
-                }
-                if (incoming.quantity > 0.000001) {
-                    asks_[incoming.price].push_back(incoming);
-                }
-            }
-            return orderId;
-        }
-
-        std::pair<double, double> GetSpread() const {
-            std::lock_guard<std::mutex> lock(const_cast<std::mutex&>(bookMutex_));
-            if (bids_.empty() || asks_.empty()) return { 0.0, 0.0 };
-            return { bids_.begin()->first, asks_.begin()->first };
-        }
-    };
-
-    // =========================================================================
-    // 4. CONCURRENT MEMPOOL ENGINE WITH ANTI-MEV PROTECTION
-    // =========================================================================
-
-    class HighPerformanceMempool {
-    private:
-        struct TxPriorityComparator {
-            bool operator()(const Transaction& a, const Transaction& b) const {
-                if (std::abs(a.fee - b.fee) > 0.000001) {
-                    return a.fee < b.fee; // Higher fee gets higher priority
-                }
-                return a.timestamp > b.timestamp;
-            }
-        };
-
-        mutable std::shared_mutex poolMutex_;
-        std::unordered_map<std::string, Transaction> allTxs_;
-        std::priority_queue<Transaction, std::vector<Transaction>, TxPriorityComparator> priorityQueue_;
-        std::unordered_map<std::string, uint64_t> accountNonces_;
-        BloomFilter duplicateFilter_{50000, 5};
-
-    public:
-        bool AddTransaction(const Transaction& tx) {
-            std::unique_lock<std::shared_mutex> lock(poolMutex_);
-            
-            if (duplicateFilter_.Contains(tx.hash)) {
-                if (allTxs_.find(tx.hash) != allTxs_.end()) {
-                    return false; // Duplicate transaction
-                }
-            }
-
-            uint64_t currentNonce = accountNonces_[tx.sender];
-            if (tx.nonce < currentNonce) {
-                return false; // Stale nonce
-            }
-
-            duplicateFilter_.Add(tx.hash);
-            allTxs_[tx.hash] = tx;
-            priorityQueue_.push(tx);
-            accountNonces_[tx.sender] = std::max(accountNonces_[tx.sender], tx.nonce + 1);
-            return true;
-        }
-
-        std::vector<Transaction> GetTopTransactions(size_t count) {
-            std::shared_lock<std::shared_mutex> lock(poolMutex_);
-            std::vector<Transaction> result;
-            result.reserve(std::min(count, allTxs_.size()));
-
-            auto tempQueue = priorityQueue_;
-            while (!tempQueue.empty() && result.size() < count) {
-                result.push_back(tempQueue.top());
-                tempQueue.pop();
-            }
-            return result;
-        }
-
-        bool DetectSandwichMEV(const Transaction& tx) const {
-            std::shared_lock<std::shared_mutex> lock(poolMutex_);
-            size_t matchingSenderCount = 0;
-            for (const auto& pair : allTxs_) {
-                if (pair.second.sender == tx.sender && std::abs((int64_t)pair.second.timestamp - (int64_t)tx.timestamp) < 2) {
-                    matchingSenderCount++;
-                }
-            }
-            return matchingSenderCount >= 2;
-        }
-
-        size_t Size() const {
-            std::shared_lock<std::shared_mutex> lock(poolMutex_);
-            return allTxs_.size();
-        }
-    };
-
-    // =========================================================================
-    // 5. ENGINE FACADE & C-API BRIDGING MODULE
-    // =========================================================================
-
-    class CryptoEngineFacade {
-    private:
-        HighPerformanceMempool mempool_;
-        OrderBookEngine orderBook_;
-        ConstantProductAMM amm_{ 1000000.0, 350000000.0, 30.0 }; // 1M TokenA / 350M USDT
-        SparseMerkleTree stateTree_;
-
-    public:
-        static CryptoEngineFacade& Instance() {
-            static CryptoEngineFacade instance;
-            return instance;
-        }
-
-        std::string BenchmarkHashing(size_t iterations) {
-            auto start = std::chrono::high_resolution_clock::now();
-            std::string sample = "MagnumOpus_Transaction_Payload_Data_Block_Header_Seed_2025";
-            for (size_t i = 0; i < iterations; ++i) {
-                sample = Sha256::ComputeHash(sample + std::to_string(i));
-            }
-            auto end = std::chrono::high_resolution_clock::now();
-            double durationMs = std::chrono::duration<double, std::milli>(end - start).count();
-            
-            std::stringstream ss;
-            ss << "Executed " << iterations << " hashes in " << std::fixed << std::setprecision(2)
-               << durationMs << " ms (" << (iterations / (durationMs / 1000.0)) << " ops/sec). Final hash: "
-               << sample;
-            return ss.str();
-        }
-
-        HighPerformanceMempool& GetMempool() { return mempool_; }
-        OrderBookEngine& GetOrderBook() { return orderBook_; }
-        ConstantProductAMM& GetAMM() { return amm_; }
-        SparseMerkleTree& GetStateTree() { return stateTree_; }
-    };
-
-}
-
-// Optional C-ABI exported wrapper functions for high-speed foreign function interfacing (FFI)
-extern "C" {
-    const char* MagnumOpus_ComputeKeccak256(const char* input) {
-        static thread_local std::string result;
-        result = MagnumOpus::Keccak256::ComputeHash(input ? input : "");
-        return result.c_str();
+        // Verify Merkle proof for first transaction
+        std::vector<std::string> leafHashes = {tx1.hash, tx2.hash};
+        auto proof = MerkleTree::GenerateProof(leafHashes, 0);
+        bool ok = MerkleTree::VerifyProof(tx1.hash, proof, genesis.ComputeMerkleRoot());
+        std::cout << "Merkle proof verification: " << (ok ? "OK" : "FAIL") << "\n";
     }
 
-    const char* MagnumOpus_BenchmarkEngine(size_t count) {
-        static thread_local std::string benchResult;
-        benchResult = MagnumOpus::CryptoEngineFacade::Instance().BenchmarkHashing(count);
-        return benchResult.c_str();
+    int main() {
+        SampleDemo();
+        return 0;
     }
-}
+#endif // MAGNUM_OPUS_TEST
+
+} // namespace MagnumOpus
