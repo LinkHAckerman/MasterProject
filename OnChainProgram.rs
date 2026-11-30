@@ -8,6 +8,7 @@
  */
 use anchor_lang::prelude::*;
 use anchor_lang::system_program::{transfer, Transfer};
+use anchor_lang::solana_program::program::invoke;
 
 // Unique identifier for this program
 declare_id!("MagnumOpus1111111111111111111111111111111111");
@@ -186,11 +187,11 @@ pub struct RewardRateUpdatedEvent {
 // -----------------------------------------------------------------------------
 pub fn calculate_fee(amount: u64, fee_basis_points: u16) -> Result<u64> {
     // fee = amount * fee_basis_points / 10_000
-    let fee = (amount
+    let fee = amount
         .checked_mul(fee_basis_points as u64)
         .ok_or(MagnumError::MathOverflow)?
         .checked_div(10_000)
-        .ok_or(MagnumError::MathOverflow)?);
+        .ok_or(MagnumError::MathOverflow)?;
     Ok(fee)
 }
 
@@ -199,6 +200,238 @@ fn validate_memo(memo: &str) -> Result<()> {
         return Err(MagnumError::InvalidMemoLength.into());
     }
     Ok(())
+}
+
+// -----------------------------------------------------------------------------
+// Program entry points
+// -----------------------------------------------------------------------------
+#[program]
+pub mod magnum_opus {
+    use super::*;
+
+    pub fn initialize(
+        ctx: Context<Initialize>,
+        fee_basis_points: u16,
+        reward_rate_per_sec: u64,
+    ) -> Result<()> {
+        // Validate fee basis points
+        if fee_basis_points > MAX_FEE_BASIS_POINTS {
+            return Err(MagnumError::InvalidFeeBasisPoints.into());
+        }
+        // Validate reward rate
+        if reward_rate_per_sec == 0 {
+            return Err(MagnumError::InvalidRewardRate.into());
+        }
+        let state = &mut ctx.accounts.state;
+        state.bump = *ctx.bumps.get("state").ok_or(ProgramError::InvalidArgument)?;
+        state.authority = ctx.accounts.authority.key();
+        state.treasury = ctx.accounts.treasury.key();
+        state.fee_basis_points = fee_basis_points;
+        state.reward_rate_per_sec = reward_rate_per_sec;
+        state.transaction_count = 0;
+        state.total_volume = 0;
+        state.proposal_count = 0;
+        state.is_paused = false;
+        state.accumulated_fees = 0;
+
+        // Initialize fee vault PDA (no lamports transferred here, just PDA creation)
+        let fee_vault = &mut ctx.accounts.fee_vault;
+        // No data stored in fee_vault; it's just a PDA to hold lamports.
+
+        emit!(ProtocolInitializedEvent {
+            authority: state.authority,
+            treasury: state.treasury,
+            fee_basis_points,
+            timestamp: Clock::get()?.unix_timestamp,
+        });
+        Ok(())
+    }
+
+    pub fn update_config(
+        ctx: Context<UpdateConfig>,
+        new_fee_basis_points: Option<u16>,
+        new_treasury: Option<Pubkey>,
+        pause: Option<bool>,
+    ) -> Result<()> {
+        let state = &mut ctx.accounts.state;
+        if let Some(fee) = new_fee_basis_points {
+            if fee > MAX_FEE_BASIS_POINTS {
+                return Err(MagnumError::InvalidFeeBasisPoints.into());
+            }
+            state.fee_basis_points = fee;
+        }
+        if let Some(treasury) = new_treasury {
+            state.treasury = treasury;
+        }
+        if let Some(p) = pause {
+            state.is_paused = p;
+        }
+        emit!(ConfigUpdatedEvent {
+            authority: state.authority,
+            fee_basis_points: state.fee_basis_points,
+            treasury: state.treasury,
+            is_paused: state.is_paused,
+            timestamp: Clock::get()?.unix_timestamp,
+        });
+        Ok(())
+    }
+
+    pub fn process_transaction(
+        ctx: Context<ProcessTransaction>,
+        amount: u64,
+        memo: String,
+    ) -> Result<()> {
+        // Basic validations
+        if amount == 0 {
+            return Err(MagnumError::InvalidAmount.into());
+        }
+        if ctx.accounts.state.is_paused {
+            return Err(MagnumError::ProtocolPaused.into());
+        }
+        validate_memo(&memo)?;
+
+        // Calculate fee
+        let fee = calculate_fee(amount, ctx.accounts.state.fee_basis_points)?;
+        let net_amount = amount.checked_sub(fee).ok_or(MagnumError::MathOverflow)?;
+
+        // Ensure sender has enough balance
+        if ctx.accounts.sender_account.balance < amount {
+            return Err(MagnumError::InsufficientFunds.into());
+        }
+
+        // Update balances
+        ctx.accounts.sender_account.balance = ctx.accounts.sender_account.balance.checked_sub(amount).ok_or(MagnumError::MathOverflow)?;
+        ctx.accounts.recipient_account.balance = ctx.accounts.recipient_account.balance.checked_add(net_amount).ok_or(MagnumError::MathOverflow)?;
+        ctx.accounts.state.accumulated_fees = ctx.accounts.state.accumulated_fees.checked_add(fee).ok_or(MagnumError::MathOverflow)?;
+
+        // Update statistics
+        ctx.accounts.state.transaction_count = ctx.accounts.state.transaction_count.checked_add(1).ok_or(MagnumError::MathOverflow)?;
+        ctx.accounts.state.total_volume = ctx.accounts.state.total_volume.checked_add(amount).ok_or(MagnumError::MathOverflow)?;
+
+        // Populate transaction record (PDA already allocated by the context)
+        let tx_record = &mut ctx.accounts.transaction_record;
+        tx_record.bump = *ctx.bumps.get("transaction_record").ok_or(ProgramError::InvalidArgument)?;
+        tx_record.tx_id = *ctx.accounts.tx_id.as_ref();
+        tx_record.sender = ctx.accounts.sender.key();
+        tx_record.recipient = ctx.accounts.recipient.key();
+        tx_record.gross_amount = amount;
+        tx_record.fee_amount = fee;
+        tx_record.net_amount = net_amount;
+        tx_record.memo = memo.clone();
+        tx_record.timestamp = Clock::get()?.unix_timestamp;
+
+        // Emit event
+        emit!(TransactionProcessedEvent {
+            sender: ctx.accounts.sender.key(),
+            recipient: ctx.accounts.recipient.key(),
+            gross_amount: amount,
+            fee_amount: fee,
+            net_amount,
+            memo,
+            timestamp: Clock::get()?.unix_timestamp,
+        });
+        Ok(())
+    }
+
+    pub fn withdraw_fees(ctx: Context<WithdrawFees>) -> Result<()> {
+        let state = &mut ctx.accounts.state;
+        let fee_vault_lamports = ctx.accounts.fee_vault.to_account_info().lamports();
+        let amount = state.accumulated_fees;
+        if amount == 0 {
+            return Ok(()); // Nothing to withdraw
+        }
+        // Transfer lamports from fee_vault PDA to treasury using CPI
+        let seeds = &[FEE_VAULT_SEED, &[ctx.bumps["fee_vault"]]];
+        let signer = &[&seeds[..]];
+        let ix = Transfer {
+            from: ctx.accounts.fee_vault.to_account_info().clone(),
+            to: ctx.accounts.treasury.to_account_info().clone(),
+        };
+        invoke_signed(&ix.into(), &[
+            ctx.accounts.fee_vault.to_account_info(),
+            ctx.accounts.treasury.to_account_info(),
+            ctx.accounts.system_program.to_account_info(),
+        ], signer)?;
+        // Reset accumulated fees
+        state.accumulated_fees = 0;
+        emit!(FeesWithdrawnEvent {
+            authority: ctx.accounts.authority.key(),
+            amount,
+            timestamp: Clock::get()?.unix_timestamp,
+        });
+        Ok(())
+    }
+
+    pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> {
+        if amount == 0 {
+            return Err(MagnumError::InvalidAmount.into());
+        }
+        // Transfer lamports from the depositor (signer) to the user PDA
+        let seeds = &[b"user_account", ctx.accounts.user.owner.as_ref(), &[ctx.accounts.user.bump]];
+        let signer = &[&seeds[..]];
+        let ix = Transfer {
+            from: ctx.accounts.depositor.to_account_info().clone(),
+            to: ctx.accounts.user.to_account_info().clone(),
+        };
+        invoke_signed(&ix.into(), &[
+            ctx.accounts.depositor.to_account_info(),
+            ctx.accounts.user.to_account_info(),
+            ctx.accounts.system_program.to_account_info(),
+        ], signer)?;
+        ctx.accounts.user.balance = ctx.accounts.user.balance.checked_add(amount).ok_or(MagnumError::MathOverflow)?;
+        ctx.accounts.user.last_updated = Clock::get()?.unix_timestamp;
+        emit!(DepositEvent {
+            user: ctx.accounts.user.owner,
+            amount,
+            timestamp: Clock::get()?.unix_timestamp,
+        });
+        Ok(())
+    }
+
+    pub fn withdraw(ctx: Context<Withdrawal>, amount: u64) -> Result<()> {
+        if amount == 0 {
+            return Err(MagnumError::InvalidAmount.into());
+        }
+        if ctx.accounts.user.balance < amount {
+            return Err(MagnumError::InsufficientFunds.into());
+        }
+        // Transfer lamports from user PDA to the withdrawer (signer)
+        let seeds = &[b"user_account", ctx.accounts.user.owner.as_ref(), &[ctx.accounts.user.bump]];
+        let signer = &[&seeds[..]];
+        let ix = Transfer {
+            from: ctx.accounts.user.to_account_info().clone(),
+            to: ctx.accounts.withdrawer.to_account_info().clone(),
+        };
+        invoke_signed(&ix.into(), &[
+            ctx.accounts.user.to_account_info(),
+            ctx.accounts.withdrawer.to_account_info(),
+            ctx.accounts.system_program.to_account_info(),
+        ], signer)?;
+        ctx.accounts.user.balance = ctx.accounts.user.balance.checked_sub(amount).ok_or(MagnumError::MathOverflow)?;
+        ctx.accounts.user.last_updated = Clock::get()?.unix_timestamp;
+        emit!(WithdrawalEvent {
+            user: ctx.accounts.user.owner,
+            amount,
+            timestamp: Clock::get()?.unix_timestamp,
+        });
+        Ok(())
+    }
+
+    pub fn update_reward_rate(ctx: Context<UpdateRewardRate>, new_rate: u64) -> Result<()> {
+        if new_rate == 0 {
+            return Err(MagnumError::InvalidRewardRate.into());
+        }
+        let state = &mut ctx.accounts.state;
+        let old = state.reward_rate_per_sec;
+        state.reward_rate_per_sec = new_rate;
+        emit!(RewardRateUpdatedEvent {
+            authority: ctx.accounts.authority.key(),
+            old_reward_rate: old,
+            new_reward_rate: new_rate,
+            timestamp: Clock::get()?.unix_timestamp,
+        });
+        Ok(())
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -217,7 +450,7 @@ pub struct Initialize<'info> {
     #[account(
         init,
         payer = authority,
-        space = 8,
+        space = 0,
         seeds = [FEE_VAULT_SEED],
         bump
     )]
@@ -225,6 +458,8 @@ pub struct Initialize<'info> {
     pub fee_vault: UncheckedAccount<'info>,
     #[account(mut)]
     pub authority: Signer<'info>,
+    /// Treasury account (can be any system account)
+    pub treasury: UncheckedAccount<'info>,
     pub system_program: Program<'info, System>,
 }
 
@@ -283,6 +518,10 @@ pub struct ProcessTransaction<'info> {
     /// CHECK: Fee vault PDA
     pub fee_vault: UncheckedAccount<'info>,
     pub system_program: Program<'info, System>,
+    /// The transaction ID (hash) is passed in as a separate account data
+    #[account(seeds = [b"tx_id", sender.key().as_ref()], bump)]
+    /// This is a dummy account used only for deriving the PDA; its data is ignored.
+    pub tx_id: AccountInfo<'info>,
 }
 
 #[derive(Accounts)]
@@ -311,43 +550,37 @@ pub struct WithdrawFees<'info> {
 
 #[derive(Accounts)]
 pub struct Deposit<'info> {
-    #[account(
-        mut,
-        seeds = [b"magnum_opus_state"],
-        bump = state.bump
-    )]
+    #[account(mut)]
     pub state: Account<'info, MagnumOpusState>,
     #[account(
         init_if_needed,
-        payer = user,
+        payer = depositor,
         space = 8 + std::mem::size_of::<UserAccount>(),
         seeds = [b"user_account", user.key().as_ref()],
         bump
     )]
-    pub user_account: Account<'info, UserAccount>,
+    pub user: Account<'info, UserAccount>,
     #[account(mut)]
-    pub user: Signer<'info>,
+    pub depositor: Signer<'info>,
     pub system_program: Program<'info, System>,
 }
 
 #[derive(Accounts)]
-pub struct Withdraw<'info> {
-    #[account(
-        mut,
-        seeds = [b"magnum_opus_state"],
-        bump = state.bump
-    )]
+pub struct Withdrawal<'info> {
+    #[account(mut)]
     pub state: Account<'info, MagnumOpusState>,
     #[account(
         mut,
-        seeds = [b"user_account", user.key().as_ref()],
-        bump = user_account.bump,
+        seeds = [b"user_account", user.owner.as_ref()],
+        bump = user.bump,
         has_one = owner @ MagnumError::Unauthorized
     )]
-    pub user_account: Account<'info, UserAccount>,
+    pub user: Account<'info, UserAccount>,
     #[account(mut)]
-    pub user: Signer<'info>,
+    pub withdrawer: Signer<'info>,
     pub system_program: Program<'info, System>,
+    /// The owner of the user account (must match signer)
+    pub owner: Signer<'info>,
 }
 
 #[derive(Accounts)]
@@ -361,342 +594,4 @@ pub struct UpdateRewardRate<'info> {
     pub state: Account<'info, MagnumOpusState>,
     #[account(mut)]
     pub authority: Signer<'info>,
-}
-
-// -----------------------------------------------------------------------------
-// Program module
-// -----------------------------------------------------------------------------
-#[program]
-pub mod magnum_opus {
-    use super::*;
-
-    pub fn initialize(ctx: Context<Initialize>, fee_basis_points: u16) -> Result<()> {
-        require!(
-            fee_basis_points <= MAX_FEE_BASIS_POINTS,
-            MagnumError::InvalidFeeBasisPoints
-        );
-
-        let state = &mut ctx.accounts.state;
-        let authority = &ctx.accounts.authority;
-        let clock = Clock::get()?;
-
-        // Initialize state
-        state.bump = *ctx.bumps.get("magnum_opus_state").unwrap();
-        state.authority = authority.key();
-        state.treasury = authority.key();
-        state.fee_basis_points = fee_basis_points;
-        state.reward_rate_per_sec = 0;
-        state.transaction_count = 0;
-        state.total_volume = 0;
-        state.proposal_count = 0;
-        state.is_paused = false;
-        state.accumulated_fees = 0;
-
-        emit!(ProtocolInitializedEvent {
-            authority: authority.key(),
-            treasury: authority.key(),
-            fee_basis_points,
-            timestamp: clock.unix_timestamp,
-        });
-
-        Ok(())
-    }
-
-    pub fn update_config(
-        ctx: Context<UpdateConfig>,
-        fee_basis_points: Option<u16>,
-        treasury: Option<Pubkey>,
-        is_paused: Option<bool>,
-    ) -> Result<()> {
-        let state = &mut ctx.accounts.state;
-        let authority = &ctx.accounts.authority;
-        let clock = Clock::get()?;
-
-        if let Some(fp) = fee_basis_points {
-            require!(fp <= MAX_FEE_BASIS_POINTS, MagnumError::InvalidFeeBasisPoints);
-            state.fee_basis_points = fp;
-        }
-        if let Some(t) = treasury {
-            state.treasury = t;
-        }
-        if let Some(p) = is_paused {
-            state.is_paused = p;
-        }
-
-        emit!(ConfigUpdatedEvent {
-            authority: authority.key(),
-            fee_basis_points: state.fee_basis_points,
-            treasury: state.treasury,
-            is_paused: state.is_paused,
-            timestamp: clock.unix_timestamp,
-        });
-
-        Ok(())
-    }
-
-    pub fn process_transaction(
-        ctx: Context<ProcessTransaction>,
-        tx_id: [u8; 32],
-        gross_amount: u64,
-        memo: String,
-    ) -> Result<()> {
-        let state = &mut ctx.accounts.state;
-        let sender_account = &mut ctx.accounts.sender_account;
-        let recipient_account = &mut ctx.accounts.recipient_account;
-        let transaction_record = &mut ctx.accounts.transaction_record;
-        let sender = &ctx.accounts.sender;
-        let recipient = &ctx.accounts.recipient;
-        let fee_vault = &ctx.accounts.fee_vault;
-        let clock = Clock::get()?;
-
-        // Check if protocol is paused
-        if state.is_paused {
-            return Err(MagnumError::ProtocolPaused.into());
-        }
-
-        // Validate amount
-        if gross_amount == 0 {
-            return Err(MagnumError::InvalidAmount.into());
-        }
-
-        // Validate memo
-        validate_memo(&memo)?;
-
-        // Calculate fee
-        let fee_amount = calculate_fee(gross_amount, state.fee_basis_points)?;
-        let net_amount = gross_amount.checked_sub(fee_amount).ok_or(MagnumError::MathOverflow)?;
-
-        // Check sender has sufficient balance
-        if sender_account.balance < gross_amount {
-            return Err(MagnumError::InsufficientFunds.into());
-        }
-
-        // Update sender and recipient balances in UserAccount PDAs
-        sender_account.balance = sender_account.balance.checked_sub(gross_amount).ok_or(MagnumError::MathOverflow)?;
-        sender_account.last_updated = clock.unix_timestamp;
-
-        recipient_account.balance = recipient_account.balance.checked_add(net_amount).ok_or(MagnumError::MathOverflow)?;
-        recipient_account.last_updated = clock.unix_timestamp;
-
-        // Transfer fee to fee vault from sender
-        if fee_amount > 0 {
-            let cpi_context = CpiContext::new(
-                ctx.accounts.system_program.to_account_info(),
-                Transfer {
-                    from: sender.to_account_info(),
-                    to: fee_vault.to_account_info(),
-                },
-            );
-            transfer(cpi_context, fee_amount)?;
-        }
-
-        // Transfer net amount to recipient
-        if net_amount > 0 {
-            let cpi_context = CpiContext::new(
-                ctx.accounts.system_program.to_account_info(),
-                Transfer {
-                    from: sender.to_account_info(),
-                    to: recipient.to_account_info(),
-                },
-            );
-            transfer(cpi_context, net_amount)?;
-        }
-
-        // Update state
-        state.transaction_count = state.transaction_count.checked_add(1).ok_or(MagnumError::MathOverflow)?;
-        state.total_volume = state.total_volume.checked_add(gross_amount).ok_or(MagnumError::MathOverflow)?;
-        state.accumulated_fees = state.accumulated_fees.checked_add(fee_amount).ok_or(MagnumError::MathOverflow)?;
-
-        // Initialize transaction record
-        transaction_record.tx_id = tx_id;
-        transaction_record.sender = sender.key();
-        transaction_record.recipient = recipient.key();
-        transaction_record.gross_amount = gross_amount;
-        transaction_record.fee_amount = fee_amount;
-        transaction_record.net_amount = net_amount;
-        transaction_record.memo = memo.clone();
-        transaction_record.timestamp = clock.unix_timestamp;
-        transaction_record.bump = *ctx.bumps.get("transaction_record").unwrap();
-
-        // Emit event
-        emit!(TransactionProcessedEvent {
-            sender: sender.key(),
-            recipient: recipient.key(),
-            gross_amount,
-            fee_amount,
-            net_amount,
-            memo,
-            timestamp: clock.unix_timestamp,
-        });
-
-        Ok(())
-    }
-
-    pub fn withdraw_fees(ctx: Context<WithdrawFees>, amount: u64) -> Result<()> {
-        let state = &mut ctx.accounts.state;
-        let fee_vault = &ctx.accounts.fee_vault;
-        let treasury = &ctx.accounts.treasury;
-        let authority = &ctx.accounts.authority;
-        let clock = Clock::get()?;
-
-        // Check if amount is valid
-        if amount == 0 || amount > state.accumulated_fees {
-            return Err(MagnumError::InvalidAmount.into());
-        }
-
-        // Verify fee vault has sufficient lamports
-        let fee_vault_balance = fee_vault.lamports();
-        if fee_vault_balance < amount {
-            return Err(MagnumError::FeeVaultInsufficientBalance.into());
-        }
-
-        // Transfer fees from fee vault to treasury
-        let cpi_context = CpiContext::new(
-            ctx.accounts.system_program.to_account_info(),
-            Transfer {
-                from: fee_vault.to_account_info(),
-                to: treasury.to_account_info(),
-            },
-        );
-        transfer(cpi_context, amount)?;
-
-        // Update state
-        state.accumulated_fees = state.accumulated_fees.checked_sub(amount).ok_or(MagnumError::MathOverflow)?;
-
-        // Emit event
-        emit!(FeesWithdrawnEvent {
-            authority: authority.key(),
-            amount,
-            timestamp: clock.unix_timestamp,
-        });
-
-        Ok(())
-    }
-
-    pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> {
-        let state = &mut ctx.accounts.state;
-        let user_account = &mut ctx.accounts.user_account;
-        let user = &ctx.accounts.user;
-        let clock = Clock::get()?;
-
-        // Check if protocol is paused
-        if state.is_paused {
-            return Err(MagnumError::ProtocolPaused.into());
-        }
-
-        // Validate amount
-        if amount == 0 {
-            return Err(MagnumError::InvalidAmount.into());
-        }
-
-        // Initialize user account if newly created
-        if user_account.owner == Pubkey::default() {
-            user_account.owner = user.key();
-            user_account.balance = 0;
-            user_account.last_updated = clock.unix_timestamp;
-            user_account.bump = *ctx.bumps.get("user_account").unwrap();
-        }
-
-        // Transfer lamports from user to program (user_account PDA)
-        let cpi_context = CpiContext::new(
-            ctx.accounts.system_program.to_account_info(),
-            Transfer {
-                from: user.to_account_info(),
-                to: user_account.to_account_info(),
-            },
-        );
-        transfer(cpi_context, amount)?;
-
-        // Update user account balance
-        user_account.balance = user_account.balance.checked_add(amount).ok_or(MagnumError::MathOverflow)?;
-        user_account.last_updated = clock.unix_timestamp;
-
-        // Emit event
-        emit!(DepositEvent {
-            user: user.key(),
-            amount,
-            timestamp: clock.unix_timestamp,
-        });
-
-        Ok(())
-    }
-
-    pub fn withdraw(ctx: Context<Withdraw>, amount: u64) -> Result<()> {
-        let state = &ctx.accounts.state;
-        let user_account = &mut ctx.accounts.user_account;
-        let user = &ctx.accounts.user;
-        let clock = Clock::get()?;
-
-        // Check if protocol is paused
-        if state.is_paused {
-            return Err(MagnumError::ProtocolPaused.into());
-        }
-
-        // Validate amount
-        if amount == 0 {
-            return Err(MagnumError::InvalidAmount.into());
-        }
-
-        // Check user has sufficient balance
-        if user_account.balance < amount {
-            return Err(MagnumError::InsufficientFunds.into());
-        }
-
-        // Transfer lamports from user_account PDA to user
-        // Note: PDA signing requires seeds
-        let user_key = user.key();
-        let seeds = &[
-            b"user_account",
-            user_key.as_ref(),
-            &[user_account.bump],
-        ];
-        let signer_seeds = &[&seeds[..]];
-
-        let cpi_context = CpiContext::new_with_signer(
-            ctx.accounts.system_program.to_account_info(),
-            Transfer {
-                from: user_account.to_account_info(),
-                to: user.to_account_info(),
-            },
-            signer_seeds,
-        );
-        transfer(cpi_context, amount)?;
-
-        // Update user account balance
-        user_account.balance = user_account.balance.checked_sub(amount).ok_or(MagnumError::MathOverflow)?;
-        user_account.last_updated = clock.unix_timestamp;
-
-        // Emit event
-        emit!(WithdrawalEvent {
-            user: user.key(),
-            amount,
-            timestamp: clock.unix_timestamp,
-        });
-
-        Ok(())
-    }
-
-    pub fn update_reward_rate(ctx: Context<UpdateRewardRate>, new_reward_rate: u64) -> Result<()> {
-        let state = &mut ctx.accounts.state;
-        let authority = &ctx.accounts.authority;
-        let clock = Clock::get()?;
-
-        // Validate reward rate
-        if new_reward_rate == 0 {
-            return Err(MagnumError::InvalidRewardRate.into());
-        }
-
-        let old_reward_rate = state.reward_rate_per_sec;
-        state.reward_rate_per_sec = new_reward_rate;
-
-        // Emit event
-        emit!(RewardRateUpdatedEvent {
-            authority: authority.key(),
-            old_reward_rate,
-            new_reward_rate,
-            timestamp: clock.unix_timestamp,
-        });
-
-        Ok(())
-    }
 }
