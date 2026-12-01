@@ -119,7 +119,12 @@ contract MagnumOpusToken is
     // ---------------------------------------------------------------------
     function airdrop(address[] calldata recipients, uint256[] calldata amounts) external onlyRole(AIRDROP_ROLE) {
         require(recipients.length == amounts.length, "MOP: recipients and amounts length mismatch");
-        require(totalSupply() + amounts.reduce((x, y) => x + y) <= maxSupply, "MOP: exceeds max supply");
+        
+        uint256 totalAmount = 0;
+        for (uint256 i = 0; i < amounts.length; i++) {
+            totalAmount += amounts[i];
+        }
+        require(totalSupply() + totalAmount <= maxSupply, "MOP: exceeds max supply");
 
         for (uint256 i = 0; i < recipients.length; i++) {
             _mint(recipients[i], amounts[i]);
@@ -133,12 +138,23 @@ contract MagnumOpusToken is
     function batchTransfer(address[] calldata recipients, uint256[] calldata amounts) external {
         require(recipients.length == amounts.length, "MOP: recipients and amounts length mismatch");
 
+        uint256 totalAmount = 0;
+        for (uint256 i = 0; i < amounts.length; i++) {
+            totalAmount += amounts[i];
+        }
+        require(balanceOf(msg.sender) >= totalAmount, "MOP: insufficient balance for batch transfer");
+
         for (uint256 i = 0; i < recipients.length; i++) {
             _transfer(msg.sender, recipients[i], amounts[i]);
         }
 
         emit BatchTransfer(msg.sender, recipients, amounts);
     }
+
+    // ---------------------------------------------------------------------
+    // UUPS Upgradeability
+    // ---------------------------------------------------------------------
+    function _authorizeUpgrade(address newImplementation) internal override onlyRole(ADMIN_ROLE) {}
 }
 
 /**
@@ -162,9 +178,14 @@ contract MagnumOpusNFT is
     bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
     bytes32 public constant ROYALTY_ROLE = keccak256("ROYALTY_ROLE");
 
+    // Lazy minting: merkle root for allowlist
+    bytes32 public merkleRoot;
+    mapping(bytes32 => bool) public usedMerkleProofs;
+
     // Events
     event LazyMint(uint256 indexed tokenId, address indexed minter, address indexed to, string uri);
     event BatchMint(address indexed minter, address[] recipients, uint256[] tokenIds, string[] uris);
+    event MerkleRootUpdated(bytes32 indexed newRoot);
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() initializer {}
@@ -193,6 +214,18 @@ contract MagnumOpusNFT is
         super._beforeTokenTransfer(from, to, tokenId);
     }
 
+    function _burn(uint256 tokenId) internal override(ERC721Upgradeable, ERC721URIStorageUpgradeable) {
+        super._burn(tokenId);
+    }
+
+    function tokenURI(uint256 tokenId) public view override(ERC721Upgradeable, ERC721URIStorageUpgradeable) returns (string memory) {
+        return super.tokenURI(tokenId);
+    }
+
+    function supportsInterface(bytes4 interfaceId) public view override(ERC721Upgradeable, ERC721EnumerableUpgradeable, ERC721URIStorageUpgradeable, ERC2981Upgradeable, AccessControlUpgradeable) returns (bool) {
+        return super.supportsInterface(interfaceId);
+    }
+
     // ---------------------------------------------------------------------
     // Access–controlled functions
     // ---------------------------------------------------------------------
@@ -208,15 +241,38 @@ contract MagnumOpusNFT is
         _setDefaultRoyalty(recipient, _royaltyFeeNumerator());
     }
 
+    function setMerkleRoot(bytes32 newRoot) external onlyRole(ADMIN_ROLE) {
+        merkleRoot = newRoot;
+        emit MerkleRootUpdated(newRoot);
+    }
+
     // ---------------------------------------------------------------------
     // Lazy minting functionality
     // ---------------------------------------------------------------------
-    function lazyMint(address to, string memory uri) external onlyRole(MINTER_ROLE) returns (uint256) {
+    function lazyMint(address to, string calldata uri, bytes32[] calldata merkleProof) external nonReentrant {
+        require(merkleRoot != bytes32(0), "MOP: merkle root not set");
+        require(_verifyMerkleProof(merkleProof, keccak256(abi.encodePacked(to))), "MOP: invalid merkle proof");
+        require(!usedMerkleProofs[keccak256(abi.encodePacked(to))], "MOP: proof already used");
+
         uint256 tokenId = _tokenIdCounter.current();
         _mint(to, tokenId);
         _setTokenURI(tokenId, uri);
+        usedMerkleProofs[keccak256(abi.encodePacked(to))] = true;
+
         emit LazyMint(tokenId, msg.sender, to, uri);
-        return tokenId;
+    }
+
+    function _verifyMerkleProof(bytes32[] calldata proof, bytes32 leaf) internal pure returns (bool) {
+        bytes32 computedHash = leaf;
+        for (uint256 i = 0; i < proof.length; i++) {
+            bytes32 proofElement = proof[i];
+            if (computedHash < proofElement) {
+                computedHash = keccak256(abi.encodePacked(computedHash, proofElement));
+            } else {
+                computedHash = keccak256(abi.encodePacked(proofElement, computedHash));
+            }
+        }
+        return computedHash == merkleRoot;
     }
 
     // ---------------------------------------------------------------------
@@ -236,4 +292,9 @@ contract MagnumOpusNFT is
         emit BatchMint(msg.sender, recipients, tokenIds, uris);
         return tokenIds;
     }
+
+    // ---------------------------------------------------------------------
+    // UUPS Upgradeability
+    // ---------------------------------------------------------------------
+    function _authorizeUpgrade(address newImplementation) internal override onlyRole(ADMIN_ROLE) {}
 }

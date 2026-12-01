@@ -312,294 +312,96 @@ defmodule GossipNode.PeerRegistry do
 
   @spec update_score(pid(), integer()) :: :ok | {:error, term()}
   def update_score(pid, delta) when is_pid(pid) and is_integer(delta) do
-    case Registry.update_value(GossipNode.PeerRegistry, pid, fn meta ->
-           %{meta | score: meta.score + delta}
-         end) do
-      {_new, _old} -> :ok
-      :error -> {:error, :peer_not_found}
+    case Registry.get(GossipNode.PeerRegistry, pid) do
+      {:ok, meta} ->
+        new_score = meta.score + delta
+        new_meta = Map.put(meta, :score, new_score)
+        Registry.update(GossipNode.PeerRegistry, pid, fn _ -> new_meta end)
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @spec get_score(pid()) :: {:ok, integer()} | {:error, term()}
+  def get_score(pid) when is_pid(pid) do
+    case Registry.get(GossipNode.PeerRegistry, pid) do
+      {:ok, meta} -> {:ok, meta.score}
+      {:error, reason} -> {:error, reason}
     end
   end
 
   @spec ban_peer(pid()) :: :ok | {:error, term()}
   def ban_peer(pid) when is_pid(pid) do
-    case Registry.update_value(GossipNode.PeerRegistry, pid, fn meta ->
-           %{meta | banned: true}
-         end) do
-      {_new, _old} -> :ok
-      :error -> {:error, :peer_not_found}
-    end
-  end
-
-  @spec peer_banned?(pid()) :: boolean()
-  def peer_banned?(pid) when is_pid(pid) do
-    case Registry.lookup(GossipNode.PeerRegistry, pid) do
-      [{_pid, meta}] -> meta.banned
-      _ -> false
-    end
-  end
-
-  @spec get_score(pid()) :: integer() | nil
-  def get_score(pid) when is_pid(pid) do
-    case Registry.lookup(GossipNode.PeerRegistry, pid) do
-      [{_pid, meta}] -> meta.score
-      _ -> nil
-    end
-  end
-end
-
-defmodule GossipNode.GossipServer do
-  @moduledoc """
-  The GossipNode GossipServer module.
-  Handles transaction broadcasting, incoming message validation, fanout selection,
-  and epidemic propagation across registered peers.
-  """
-  use GenServer
-
-  alias GossipNode.Protocol
-  alias GossipNode.PeerRegistry
-
-  @type tx_hash :: binary()
-  @type tx :: map()
-  @type state :: %{
-          pending: list({tx_hash(), tx()}),
-          messages_sent: non_neg_integer(),
-          messages_received: non_neg_integer(),
-          messages_dropped: non_neg_integer(),
-          fanout: non_neg_integer(),
-          ttl: non_neg_integer()
-        }
-
-  @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
-  def start_link(_args) do
-    initial_state = %{
-      pending: [],
-      messages_sent: 0,
-      messages_received: 0,
-      messages_dropped: 0,
-      fanout: 3,
-      ttl: 10
-    }
-
-    GenServer.start_link(__MODULE__, initial_state, name: __MODULE__)
-  end
-
-  @spec new_tx(tx_hash(), tx()) :: :ok
-  def new_tx(hash, tx) do
-    msg = %{type: :tx, hash: hash, tx: tx, ttl: 10, sender: self()}
-
-    case Protocol.validate_msg(msg) do
-      {:ok, valid_msg} -> GenServer.cast(__MODULE__, {:new_tx_msg, valid_msg})
-      {:error, _reason} -> :ok
-    end
-  end
-
-  @spec incoming_msg(term()) :: :ok | {:error, term()}
-  def incoming_msg(raw_msg) do
-    case Protocol.validate_msg(raw_msg) do
-      {:ok, valid_msg} -> GenServer.cast(__MODULE__, {:process_msg, valid_msg, self()})
+    case Registry.get(GossipNode.PeerRegistry, pid) do
+      {:ok, meta} ->
+        new_meta = Map.put(meta, :banned, true)
+        Registry.update(GossipNode.PeerRegistry, pid, fn _ -> new_meta end)
       {:error, reason} -> {:error, reason}
     end
   end
 
-  @impl true
-  @spec init(state()) :: {:ok, state()}
-  def init(state) do
-    schedule_gossip()
-    {:ok, state}
-  end
-
-  @impl true
-  def handle_cast({:new_tx_msg, %{hash: hash, tx: tx}}, state) do
-    new_pending = [{hash, tx} | state.pending]
-    {:noreply, %{state | pending: new_pending}}
-  end
-
-  def handle_cast({:process_msg, %{type: :tx, hash: hash, tx: tx, ttl: ttl}, sender}, state) do
-    if PeerRegistry.peer_banned?(sender) do
-      {:noreply, %{state | messages_dropped: state.messages_dropped + 1}}
-    else
-      PeerRegistry.update_score(sender, 1)
-      GossipNode.Mempool.receive_tx(hash, tx)
-
-      if ttl > 1 do
-        relayed_msg = %{type: :tx, hash: hash, tx: tx, ttl: ttl - 1, sender: self()}
-        broadcast_to_fanout(relayed_msg, state.fanout, [sender])
-      end
-
-      {:noreply, %{state | messages_received: state.messages_received + 1}}
+  @spec unban_peer(pid()) :: :ok | {:error, term()}
+  def unban_peer(pid) when is_pid(pid) do
+    case Registry.get(GossipNode.PeerRegistry, pid) do
+      {:ok, meta} ->
+        new_meta = Map.put(meta, :banned, false)
+        Registry.update(GossipNode.PeerRegistry, pid, fn _ -> new_meta end)
+      {:error, reason} -> {:error, reason}
     end
   end
 
-  def handle_cast({:process_msg, %{type: :ping, sender: sender, timestamp: ts}, _pid}, state) do
-    pong = %{type: :pong, sender: self(), timestamp: ts}
-    if is_pid(sender), do: send(sender, {:gossip_msg, pong})
-    {:noreply, %{state | messages_received: state.messages_received + 1}}
-  end
-
-  def handle_cast({:process_msg, %{type: :pong, sender: sender}, _pid}, state) do
-    if is_pid(sender), do: PeerRegistry.update_score(sender, 1)
-    {:noreply, %{state | messages_received: state.messages_received + 1}}
-  end
-
-  def handle_cast({:process_msg, _unhandled, _sender}, state) do
-    {:noreply, %{state | messages_dropped: state.messages_dropped + 1}}
-  end
-
-  @impl true
-  def handle_info(:gossip_tick, state) do
-    if state.pending != [] do
-      Enum.each(state.pending, fn {hash, tx} ->
-        msg = %{type: :tx, hash: hash, tx: tx, ttl: state.ttl, sender: self()}
-        broadcast_to_fanout(msg, state.fanout, [])
-      end)
+  @spec is_banned?(pid()) :: boolean()
+  def is_banned?(pid) when is_pid(pid) do
+    case Registry.get(GossipNode.PeerRegistry, pid) do
+      {:ok, meta} -> meta.banned
+      {:error, _} -> false
     end
-
-    schedule_gossip()
-    {:noreply, %{state | pending: [], messages_sent: state.messages_sent + length(state.pending)}}
   end
 
-  defp broadcast_to_fanout(msg, fanout, exclude) do
-    peers = PeerRegistry.list_peers() -- exclude
-    targets = Enum.take_random(peers, fanout)
-
-    Enum.each(targets, fn peer ->
-      if is_pid(peer) and Process.alive?(peer) do
-        send(peer, {:gossip_msg, msg})
-      end
-    end)
-  end
-
-  defp schedule_gossip do
-    Process.send_after(self(), :gossip_tick, 3000)
+  @spec list_banned_peers() :: list(pid())
+  def list_banned_peers do
+    Registry.select(GossipNode.PeerRegistry, [{{:"$1", :_, :_}, [], [:"$1"]}, fn {_, meta} -> meta.banned end])
   end
 end
 
-defmodule GossipNode.PeerDiscovery do
+defmodule GossipNode.PeerScoring do
   @moduledoc """
-  The GossipNode PeerDiscovery module.
-  Handles peer discovery, seed nodes, and exchange of active peer addresses.
+  The GossipNode PeerScoring module.
+  Handles peer reputation scoring and banning of misbehaving peers.
   """
-  use GenServer
-
-  alias GossipNode.Protocol
   alias GossipNode.PeerRegistry
 
-  @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
-  def start_link(_args) do
-    GenServer.start_link(__MODULE__, %{}, name: __MODULE__)
-  end
+  @scoring_rules %{
+    valid_tx: 1,
+    invalid_tx: -5,
+    spam_tx: -10,
+    ping_response: 1,
+    peer_discovery: 2
+  }
 
-  @impl true
-  def init(state) do
-    schedule_discovery()
-    {:ok, state}
-  end
-
-  @impl true
-  def handle_info(:discover_peers, state) do
-    peers = PeerRegistry.list_peers()
-    msg = %{type: :peers, sender: self(), peers: peers}
-
-    case Protocol.validate_msg(msg) do
-      {:ok, valid_msg} ->
-        Enum.each(peers, fn peer ->
-          if is_pid(peer) and Process.alive?(peer) do
-            send(peer, {:gossip_msg, valid_msg})
-          end
-        end)
-
-      _ ->
-        :ok
+  @doc """
+  Updates a peer's score based on the specified event type.
+  """
+  @spec update_score(pid(), atom()) :: :ok | {:error, term()}
+  def update_score(pid, event) when is_pid(pid) and is_atom(event) do
+    case Map.get(@scoring_rules, event) do
+      nil -> {:error, :unknown_event}
+      delta -> PeerRegistry.update_score(pid, delta)
     end
-
-    schedule_discovery()
-    {:noreply, state}
-  end
-
-  defp schedule_discovery do
-    Process.send_after(self(), :discover_peers, 10_000)
-  end
-end
-
-defmodule GossipNode.PeerConnectionManager do
-  @moduledoc """
-  The GossipNode PeerConnectionManager module.
-  Manages active peer connection lifecycles, heartbeats, and pruning inactive peers.
-  """
-  use GenServer
-
-  alias GossipNode.PeerRegistry
-  alias GossipNode.Protocol
-
-  @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
-  def start_link(_args) do
-    GenServer.start_link(__MODULE__, %{last_ping: %{}}, name: __MODULE__)
-  end
-
-  @impl true
-  def init(state) do
-    schedule_heartbeat()
-    {:ok, state}
-  end
-
-  @impl true
-  def handle_info(:heartbeat, state) do
-    now = System.system_time(:second)
-    ping_msg = %{type: :ping, sender: self(), timestamp: now}
-
-    case Protocol.validate_msg(ping_msg) do
-      {:ok, valid_ping} ->
-        Enum.each(PeerRegistry.list_peers(), fn peer ->
-          if is_pid(peer) and Process.alive?(peer) do
-            send(peer, {:gossip_msg, valid_ping})
-          else
-            PeerRegistry.remove_peer(peer)
-          end
-        end)
-
-      _ ->
-        :ok
-    end
-
-    schedule_heartbeat()
-    {:noreply, state}
-  end
-
-  defp schedule_heartbeat do
-    Process.send_after(self(), :heartbeat, 5000)
-  end
-end
-
-defmodule GossipNode.PeerSampling do
-  @moduledoc """
-  The GossipNode PeerSampling module.
-  Implements random peer sampling for epidemic routing stability.
-  """
-  use GenServer
-
-  alias GossipNode.PeerRegistry
-
-  @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
-  def start_link(_args) do
-    GenServer.start_link(__MODULE__, %{sample_size: 5}, name: __MODULE__)
   end
 
   @doc """
-  Requests a random sample of registered active peers.
+  Checks if a peer's score has fallen below the ban threshold and bans them if necessary.
   """
-  @spec get_sample() :: list(pid())
-  def get_sample do
-    GenServer.call(__MODULE__, :get_sample)
-  end
-
-  @impl true
-  def init(state) do
-    {:ok, state}
-  end
-
-  @impl true
-  def handle_call(:get_sample, _from, state) do
-    sample = PeerRegistry.list_peers() |> Enum.take_random(state.sample_size)
-    {:reply, sample, state}
+  @spec check_ban(pid()) :: :ok | {:error, term()}
+  def check_ban(pid) when is_pid(pid) do
+    case PeerRegistry.get_score(pid) do
+      {:ok, score} ->
+        if score < -20 do
+          PeerRegistry.ban_peer(pid)
+        else
+          :ok
+        end
+      {:error, reason} -> {:error, reason}
+    end
   end
 end
