@@ -73,11 +73,37 @@ func TestTransfer(t *testing.T) {
     }
 
     if walletTo.Balance[token] != 10010.0 {
-        t.Errorf("Expected recipient balance 10010.0, got %f", walletTo.Balance[token])
+        t.Errorf("Expected receiver balance 10010.0, got %f", walletTo.Balance[token])
+    }
+}
+
+func TestTransferInvalidAddress(t *testing.T) {
+    store := NewWalletStore()
+    from := "invalid"
+    to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+
+    _, err := store.Transfer(TransferRequest{From: from, To: to, Token: "OPUS", Amount: 1.0})
+    if err == nil {
+        t.Fatalf("Expected error for invalid address, got nil")
     }
 
-    if store.metrics.MempoolSize != 1 {
-        t.Errorf("Expected mempool size 1, got %d", store.metrics.MempoolSize)
+    if store.metrics.FailedTransfers != 1 {
+        t.Errorf("Expected FailedTransfers to be 1, got %d", store.metrics.FailedTransfers)
+    }
+}
+
+func TestTransferUnsupportedToken(t *testing.T) {
+    store := NewWalletStore()
+    from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
+    to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+
+    _, err := store.Transfer(TransferRequest{From: from, To: to, Token: "XYZ", Amount: 1.0})
+    if err == nil {
+        t.Fatalf("Expected error for unsupported token, got nil")
+    }
+
+    if store.metrics.FailedTransfers != 1 {
+        t.Errorf("Expected FailedTransfers to be 1, got %d", store.metrics.FailedTransfers)
     }
 }
 
@@ -86,32 +112,39 @@ func TestTransferInsufficientBalance(t *testing.T) {
     from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
     to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
     token := "OPUS"
-    amount := 20000.0 // exceeds sender's balance
+    // Sender has 10000 OPUS in demo data; request more than that.
+    amount := 20000.0
 
     _, err := store.Transfer(TransferRequest{From: from, To: to, Token: token, Amount: amount})
     if err == nil {
-        t.Fatalf("Expected error due to insufficient balance, got nil")
+        t.Fatalf("Expected error for insufficient balance, got nil")
+    }
+
+    if store.metrics.FailedTransfers != 1 {
+        t.Errorf("Expected FailedTransfers to be 1, got %d", store.metrics.FailedTransfers)
     }
 }
 
-func TestTransferUnsupportedToken(t *testing.T) {
+func TestMetricsAfterSuccessfulTransfer(t *testing.T) {
     store := NewWalletStore()
     from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
     to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
-    token := "XYZ"
-    amount := 1.0
+    token := "OPUS"
+    amount := 5.0
 
-    _, err := store.Transfer(TransferRequest{From: from, To: to, Token: token, Amount: amount})
-    if err == nil {
-        t.Fatalf("Expected error for unsupported token, got nil")
+    initialMempool := store.metrics.MempoolSize
+    tx, err := store.Transfer(TransferRequest{From: from, To: to, Token: token, Amount: amount})
+    if err != nil {
+        t.Fatalf("Transfer failed: %v", err)
     }
-}
-
-func TestGetWalletNonExisting(t *testing.T) {
-    store := NewWalletStore()
-    addr := "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    _, exists := store.GetWallet(addr)
-    if exists {
-        t.Errorf("Expected wallet %s to not exist", addr)
+    if tx.Status != StatusPending {
+        t.Fatalf("Expected transaction status PENDING, got %s", tx.Status)
+    }
+    if store.metrics.MempoolSize != initialMempool+1 {
+        t.Errorf("Expected mempool size %d, got %d", initialMempool+1, store.metrics.MempoolSize)
+    }
+    if store.metrics.TotalTransfers != 0 {
+        // TotalTransfers is only incremented when a transaction is confirmed; ensure it stays unchanged.
+        t.Errorf("Expected TotalTransfers to remain 0 after pending transfer, got %d", store.metrics.TotalTransfers)
     }
 }

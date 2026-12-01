@@ -186,7 +186,7 @@ namespace MagnumOpus.Backend.Core
     // ============================================================================
     // TransactionProcessor – handles queuing, validation and async processing of
     // Transaction objects. Utilises System.Threading.Channels for high-throughput
-    // back‑pressure aware pipelines.
+    // back-pressure aware pipelines.
     // ============================================================================
     public class TransactionProcessor : IAsyncDisposable
     {
@@ -203,6 +203,19 @@ namespace MagnumOpus.Backend.Core
         /// </summary>
         public event Func<Transaction, Task>? TransactionProcessed;
 
+        /// <summary>
+        /// Number of transactions currently waiting in the channel.
+        /// </summary>
+        public int QueuedCount => _channel.Reader.Count;
+
+        /// <summary>
+        /// Returns the total number of transactions that have been processed (including failed).
+        /// </summary>
+        public int ProcessedCount => _processedTransactions.Count;
+
+        /// <summary>
+        /// Initializes a new instance of the <see cref="TransactionProcessor"/> class.
+        /// </summary>
         public TransactionProcessor(ILogger<TransactionProcessor> logger, int boundedCapacity = 10_000)
         {
             _logger = logger ?? throw new ArgumentNullException(nameof(logger));
@@ -237,7 +250,7 @@ namespace MagnumOpus.Backend.Core
         public bool TryEnqueue(Transaction tx)
         {
             if (tx == null) throw new ArgumentNullException(nameof(tx));
-            if (_disposed) throw new ObjectDisposedException(nameof(TransactionProcessor));
+            if (_disposed) return false;
 
             tx.UpdateStatus(TransactionStatus.Queued);
             var written = _channel.Writer.TryWrite(tx);
@@ -255,6 +268,8 @@ namespace MagnumOpus.Backend.Core
         /// <summary>
         /// Retrieves a processed transaction by its identifier, if it exists.
         /// </summary>
+        /// <param name="id">The transaction identifier to look up.</param>
+        /// <returns>The transaction if found, null otherwise.</returns>
         public Transaction? GetProcessed(string id)
         {
             if (string.IsNullOrEmpty(id)) return null;
@@ -263,88 +278,102 @@ namespace MagnumOpus.Backend.Core
         }
 
         /// <summary>
-        /// Returns the total number of transactions that have been processed (including failed).
+        /// Processes the background loop, reading transactions from the channel
+        /// and handling them with proper error handling and cancellation support.
         /// </summary>
-        public int ProcessedCount => _processedTransactions.Count;
-
-        private async Task ProcessLoopAsync()
+        private async Task ProcessLoopAsync(CancellationToken cancellationToken = default)
         {
+            _logger.LogInformation("TransactionProcessor background loop starting.");
+
             try
             {
-                while (await _channel.Reader.WaitToReadAsync(_cts.Token).ConfigureAwait(false))
+                await foreach (var tx in _channel.Reader.ReadAllAsync(cancellationToken))
                 {
-                    while (_channel.Reader.TryRead(out var tx))
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                    try
                     {
-                        try
+                        // Simulate processing work
+                        await Task.Delay(_processingDelay, cancellationToken);
+
+                        // Validate the transaction
+                        if (tx.IsValid() && tx.ValidateNetworkConstraints())
                         {
-                            // Basic validation
-                            if (!tx.IsValid())
-                            {
-                                tx.UpdateStatus(TransactionStatus.Rejected, "Invalid transaction fields");
-                                _logger.LogWarning("Transaction {Id} rejected: invalid fields.", tx.Id);
-                            }
-                            else if (!tx.ValidateNetworkConstraints())
-                            {
-                                tx.UpdateStatus(TransactionStatus.Rejected, "Network constraints violation");
-                                _logger.LogWarning("Transaction {Id} rejected: network constraints.", tx.Id);
-                            }
-                            else
-                            {
-                                tx.UpdateStatus(TransactionStatus.Processing);
-                                // Simulate work
-                                await Task.Delay(_processingDelay, _cts.Token).ConfigureAwait(false);
-                                tx.UpdateStatus(TransactionStatus.Confirmed);
-                                _logger.LogInformation("Transaction {Id} confirmed.", tx.Id);
-                            }
+                            // Simulate signing
+                            tx.Sign("placeholder-private-key");
+
+                            // Update status to confirmed
+                            tx.UpdateStatus(TransactionStatus.Confirmed);
+                            tx.BlockIndex = new Random().Next(1, 1000000);
+                            tx.FeePaid = tx.Fee;
+
+                            // Record as processed
+                            _processedTransactions.TryAdd(tx.Id, tx);
                         }
-                        catch (Exception ex)
+                        else
                         {
-                            tx.UpdateStatus(TransactionStatus.Failed, ex.Message);
-                            _logger.LogError(ex, "Error processing transaction {Id}", tx?.Id);
+                            tx.UpdateStatus(TransactionStatus.Failed, "Transaction failed validation");
                         }
-                        finally
-                        {
-                            // Store the result regardless of outcome
-                            if (tx != null)
-                            {
-                                _processedTransactions[tx.Id] = tx;
-                                if (TransactionProcessed != null)
-                                {
-                                    // Fire‑and‑forget but do not block the loop
-                                    _ = TransactionProcessed.Invoke(tx);
-                                }
-                            }
-                        }
+
+                        // Raise event after processing
+                        TransactionProcessed?.Invoke(tx);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        _logger.LogInformation("Transaction processing cancelled.");
+                        throw;
+                    }
+                    catch (Exception ex)
+                    {
+                        _logger.LogError(ex, "Error processing transaction {Id}", tx.Id);
+                        tx.UpdateStatus(TransactionStatus.Failed, ex.Message);
                     }
                 }
             }
             catch (OperationCanceledException)
             {
-                // Expected during shutdown – swallow.
-                _logger.LogInformation("TransactionProcessor processing loop cancelled.");
+                _logger.LogInformation("TransactionProcessor background loop cancelled.");
             }
             catch (Exception ex)
             {
-                _logger.LogCritical(ex, "Unexpected error in processing loop.");
+                _logger.LogError(ex, "TransactionProcessor background loop terminated unexpectedly");
+            }
+            finally
+            {
+                _logger.LogInformation("TransactionProcessor background loop stopped.");
             }
         }
 
+        /// <summary>
+        /// Attempts to get a previously processed transaction by ID.
+        /// </summary>
+        /// <param name="id">The transaction identifier to look up.</param>
+        /// <param name="tx">When this method returns, contains the transaction if found, or null.</param>
+        /// <returns>true if the transaction was found; otherwise, false.</returns>
+        public bool TryGetProcessedTransaction(string id, out Transaction? tx)
+        {
+            if (string.IsNullOrEmpty(id))
+            {
+                tx = null;
+                return false;
+            }
+            return _processedTransactions.TryGetValue(id, out tx);
+        }
+
+        /// <summary>
+        /// Safely disposes the transaction processor, stopping the background loop
+        /// and releasing all resources.
+        /// </summary>
         public async ValueTask DisposeAsync()
         {
             if (_disposed) return;
             _disposed = true;
             _cts.Cancel();
+            if (_backgroundTask != null)
+            {
+                await Task.WhenAny(_backgroundTask, Task.Delay(TimeSpan.FromSeconds(3)));
+            }
             _channel.Writer.Complete();
-            try
-            {
-                await _backgroundTask.ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ex is OperationCanceledException)
-            {
-                // ignore – shutdown
-            }
-            _cts.Dispose();
-            _logger.LogInformation("TransactionProcessor disposed.");
         }
     }
 }

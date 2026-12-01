@@ -310,98 +310,155 @@ defmodule GossipNode.PeerRegistry do
     Registry.count(GossipNode.PeerRegistry)
   end
 
-  @spec update_score(pid(), integer()) :: :ok | {:error, term()}
-  def update_score(pid, delta) when is_pid(pid) and is_integer(delta) do
-    case Registry.get(GossipNode.PeerRegistry, pid) do
-      {:ok, meta} ->
+  @spec update_peer_score(pid(), integer()) :: :ok | {:error, term()}
+  def update_peer_score(pid, delta) when is_pid(pid) and is_integer(delta) do
+    case Registry.lookup(GossipNode.PeerRegistry, pid) do
+      [{_, meta}] ->
         new_score = meta.score + delta
         new_meta = Map.put(meta, :score, new_score)
         Registry.update(GossipNode.PeerRegistry, pid, fn _ -> new_meta end)
-      {:error, reason} -> {:error, reason}
+        :ok
+      _ -> {:error, :peer_not_found}
     end
   end
 
-  @spec get_score(pid()) :: {:ok, integer()} | {:error, term()}
-  def get_score(pid) when is_pid(pid) do
-    case Registry.get(GossipNode.PeerRegistry, pid) do
-      {:ok, meta} -> {:ok, meta.score}
-      {:error, reason} -> {:error, reason}
+  @spec get_peer_score(pid()) :: {:ok, integer()} | {:error, term()}
+  def get_peer_score(pid) when is_pid(pid) do
+    case Registry.lookup(GossipNode.PeerRegistry, pid) do
+      [{_, meta}] -> {:ok, meta.score}
+      _ -> {:error, :peer_not_found}
     end
   end
 
   @spec ban_peer(pid()) :: :ok | {:error, term()}
   def ban_peer(pid) when is_pid(pid) do
-    case Registry.get(GossipNode.PeerRegistry, pid) do
-      {:ok, meta} ->
+    case Registry.lookup(GossipNode.PeerRegistry, pid) do
+      [{_, meta}] ->
         new_meta = Map.put(meta, :banned, true)
         Registry.update(GossipNode.PeerRegistry, pid, fn _ -> new_meta end)
-      {:error, reason} -> {:error, reason}
+        :ok
+      _ -> {:error, :peer_not_found}
     end
   end
 
   @spec unban_peer(pid()) :: :ok | {:error, term()}
   def unban_peer(pid) when is_pid(pid) do
-    case Registry.get(GossipNode.PeerRegistry, pid) do
-      {:ok, meta} ->
+    case Registry.lookup(GossipNode.PeerRegistry, pid) do
+      [{_, meta}] ->
         new_meta = Map.put(meta, :banned, false)
         Registry.update(GossipNode.PeerRegistry, pid, fn _ -> new_meta end)
-      {:error, reason} -> {:error, reason}
+        :ok
+      _ -> {:error, :peer_not_found}
     end
   end
 
-  @spec is_banned?(pid()) :: boolean()
-  def is_banned?(pid) when is_pid(pid) do
-    case Registry.get(GossipNode.PeerRegistry, pid) do
-      {:ok, meta} -> meta.banned
-      {:error, _} -> false
+  @spec is_peer_banned?(pid()) :: boolean()
+  def is_peer_banned?(pid) when is_pid(pid) do
+    case Registry.lookup(GossipNode.PeerRegistry, pid) do
+      [{_, meta}] -> meta.banned
+      _ -> false
     end
   end
 
-  @spec list_banned_peers() :: list(pid())
-  def list_banned_peers do
-    Registry.select(GossipNode.PeerRegistry, [{{:"$1", :_, :_}, [], [:"$1"]}, fn {_, meta} -> meta.banned end])
+  @spec get_banned_peers() :: list(pid())
+  def get_banned_peers do
+    Registry.select(GossipNode.PeerRegistry, [{{:"$1", :_, %{banned: true}}, [], [:"$1"]}])
+  end
+
+  @spec get_active_peers() :: list(pid())
+  def get_active_peers do
+    Registry.select(GossipNode.PeerRegistry, [{{:"$1", :_, %{banned: false}}, [], [:"$1"]}])
   end
 end
 
-defmodule GossipNode.PeerScoring do
+defmodule GossipNode.GossipServer do
   @moduledoc """
-  The GossipNode PeerScoring module.
-  Handles peer reputation scoring and banning of misbehaving peers.
+  The GossipNode GossipServer module.
+  Handles transaction broadcasting, peer communication, and message validation.
   """
+  use GenServer
+
+  alias GossipNode.Protocol
   alias GossipNode.PeerRegistry
 
-  @scoring_rules %{
-    valid_tx: 1,
-    invalid_tx: -5,
-    spam_tx: -10,
-    ping_response: 1,
-    peer_discovery: 2
-  }
+  @type state :: %{peers: list(pid()), banned_peers: list(pid())}
 
-  @doc """
-  Updates a peer's score based on the specified event type.
-  """
-  @spec update_score(pid(), atom()) :: :ok | {:error, term()}
-  def update_score(pid, event) when is_pid(pid) and is_atom(event) do
-    case Map.get(@scoring_rules, event) do
-      nil -> {:error, :unknown_event}
-      delta -> PeerRegistry.update_score(pid, delta)
-    end
+  @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
+  def start_link(_args) do
+    GenServer.start_link(__MODULE__, %{peers: [], banned_peers: []}, name: __MODULE__)
   end
 
   @doc """
-  Checks if a peer's score has fallen below the ban threshold and bans them if necessary.
+  Broadcasts a new transaction to all connected peers.
   """
-  @spec check_ban(pid()) :: :ok | {:error, term()}
-  def check_ban(pid) when is_pid(pid) do
-    case PeerRegistry.get_score(pid) do
-      {:ok, score} ->
-        if score < -20 do
-          PeerRegistry.ban_peer(pid)
-        else
-          :ok
+  @spec new_tx(tx_hash(), tx()) :: :ok | {:error, term()}
+  def new_tx(hash, tx) do
+    GenServer.cast(__MODULE__, {:new_tx, hash, tx})
+  end
+
+  @doc """
+  Handles incoming messages from peers.
+  """
+  @spec handle_msg(peer_id(), gossip_message()) :: :ok | {:error, term()}
+  def handle_msg(peer, msg) do
+    GenServer.cast(__MODULE__, {:handle_msg, peer, msg})
+  end
+
+  @impl true
+  @spec init(state()) :: {:ok, state()}
+  def init(state) do
+    {:ok, state}
+  end
+
+  @impl true
+  def handle_cast({:new_tx, hash, tx}, state) do
+    peers = PeerRegistry.get_active_peers()
+    Enum.each(peers, fn peer ->
+      send(peer, {:tx, hash, tx})
+    end)
+    {:noreply, state}
+  end
+
+  def handle_cast({:handle_msg, peer, msg}, state) do
+    case Protocol.validate_msg(msg) do
+      {:ok, valid_msg} ->
+        case valid_msg.type do
+          :tx -> handle_tx(peer, valid_msg)
+          :ping -> handle_ping(peer, valid_msg)
+          :pong -> handle_pong(peer, valid_msg)
+          :peers -> handle_peers(peer, valid_msg)
         end
-      {:error, reason} -> {:error, reason}
+      {:error, reason} ->
+        PeerRegistry.update_peer_score(peer, -1)
+        if PeerRegistry.get_peer_score(peer) <= -5 do
+          PeerRegistry.ban_peer(peer)
+        end
+        {:noreply, state}
     end
+  end
+
+  defp handle_tx(peer, msg) do
+    case GossipNode.Mempool.receive_tx(msg.hash, msg.tx) do
+      :ok -> PeerRegistry.update_peer_score(peer, 1)
+      {:error, _} -> PeerRegistry.update_peer_score(peer, -1)
+    end
+  end
+
+  defp handle_ping(peer, msg) do
+    send(peer, {:pong, msg.timestamp})
+    PeerRegistry.update_peer_score(peer, 1)
+  end
+
+  defp handle_pong(peer, _msg) do
+    PeerRegistry.update_peer_score(peer, 1)
+  end
+
+  defp handle_peers(peer, msg) do
+    Enum.each(msg.peers, fn new_peer ->
+      unless PeerRegistry.peer_exists?(new_peer) do
+        PeerRegistry.add_peer(new_peer)
+      end
+    end)
+    PeerRegistry.update_peer_score(peer, 1)
   end
 end
