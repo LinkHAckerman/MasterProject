@@ -57,7 +57,7 @@
                 <button class="primary-btn" id="connect-wallet-btn">
                     <span id="wallet-btn-text">Connect Wallet</span>
                 </button>
-                <button class="secondary-btn" id="theme-toggle" aria-label="Toggle dark / light theme">🌓</button>
+                <button class="secondary-btn" id="theme-toggle" aria-label="Toggle dark / light theme">\ud83c\udf13</button>
             </div>
         </div>
     </header>
@@ -176,56 +176,63 @@
                         </div>
                     </div>
 
-                    <button class="primary-btn execute-btn" id="execute-swap-btn">Execute Smart Swap</button>
+                    <button class="primary-btn" id="swap-execute-btn">Swap</button>
                 </div>
             </div>
+        </div>
 
-            <!-- Recent Cross-Chain Transactions & Mempool Table -->
-            <!-- Placeholder for future implementation -->
+        <!-- Right Column: Placeholder for Future Modules -->
+        <div class="col-4">
+            <div class="card">
+                <div class="card-header">
+                    <h2>Upcoming Features</h2>
+                </div>
+                <div class="card-body">
+                    <ul>
+                        <li>Cross‑Chain NFT Marketplace</li>
+                        <li>DeFi Yield Optimizer</li>
+                        <li>On‑Chain Governance Dashboard</li>
+                    </ul>
+                </div>
+            </div>
         </div>
     </main>
 
-    <!-- Footer -->
-    <footer class="footer">
+    <footer>
         <div class="footer-content">
-            <span>&copy; 2026 Magnum Opus Labs. All rights reserved.</span>
+            <span>© 2026 Magnum Opus. All rights reserved.</span>
             <nav class="footer-nav">
-                <a href="#" class="footer-link">Privacy Policy</a>
-                <a href="#" class="footer-link">Terms of Service</a>
-                <a href="#" class="footer-link">Docs</a>
-                <a href="#" class="footer-link">GitHub</a>
+                <a href="#">Privacy Policy</a>
+                <a href="#">Terms of Service</a>
+                <a href="#">Contact</a>
             </nav>
         </div>
     </footer>
 
-    <!-- Wallet Connection Modal -->
-    <div id="wallet-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="wallet-modal-title">
-        <div class="modal-content">
-            <h2 id="wallet-modal-title">Connect Your Wallet</h2>
-            <p>Select a provider to connect your crypto wallet.</p>
-            <button class="modal-btn" id="connect-metamask">MetaMask</button>
-            <button class="modal-btn" id="connect-walletconnect">WalletConnect</button>
-            <button class="modal-close" id="wallet-modal-close">Close</button>
-        </div>
-    </div>
-
+    <!-- Scripts -->
     <script src="app.js"></script>
     <script>
         // Theme toggle logic
         const themeToggle = document.getElementById('theme-toggle');
+        const root = document.documentElement;
+        const storedTheme = localStorage.getItem('theme');
+        if (storedTheme) {
+            root.dataset.theme = storedTheme;
+        }
         themeToggle.addEventListener('click', () => {
-            document.documentElement.classList.toggle('dark');
+            const newTheme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+            root.dataset.theme = newTheme;
+            localStorage.setItem('theme', newTheme);
         });
 
-        // Simple wallet modal handling
-        const walletBtn = document.getElementById('connect-wallet-btn');
-        const walletModal = document.getElementById('wallet-modal');
-        const modalClose = document.getElementById('wallet-modal-close');
-        walletBtn.addEventListener('click', () => {
-            walletModal.classList.remove('hidden');
-        });
-        modalClose.addEventListener('click', () => {
-            walletModal.classList.add('hidden');
+        // Simple wallet connect mock
+        const connectBtn = document.getElementById('connect-wallet-btn');
+        const walletText = document.getElementById('wallet-btn-text');
+        let walletConnected = false;
+        connectBtn.addEventListener('click', () => {
+            walletConnected = !walletConnected;
+            walletText.textContent = walletConnected ? 'Disconnect Wallet' : 'Connect Wallet';
+            // In a real implementation you would invoke web3 provider here
         });
     </script>
 </body>

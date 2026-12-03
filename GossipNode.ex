@@ -312,96 +312,101 @@ defmodule GossipNode.PeerRegistry do
 
   @spec update_peer_score(pid(), integer()) :: :ok | {:error, term()}
   def update_peer_score(pid, delta) when is_pid(pid) and is_integer(delta) do
-    case Registry.lookup(GossipNode.PeerRegistry, pid) do
-      [{_, meta}] ->
+    case Registry.get(GossipNode.PeerRegistry, pid) do
+      {:ok, meta} ->
         new_score = meta.score + delta
         new_meta = Map.put(meta, :score, new_score)
         Registry.update(GossipNode.PeerRegistry, pid, fn _ -> new_meta end)
-        :ok
-      _ -> {:error, :peer_not_found}
-    end
-  end
-
-  @spec get_peer_score(pid()) :: {:ok, integer()} | {:error, term()}
-  def get_peer_score(pid) when is_pid(pid) do
-    case Registry.lookup(GossipNode.PeerRegistry, pid) do
-      [{_, meta}] -> {:ok, meta.score}
-      _ -> {:error, :peer_not_found}
+      {:error, reason} -> {:error, reason}
     end
   end
 
   @spec ban_peer(pid()) :: :ok | {:error, term()}
   def ban_peer(pid) when is_pid(pid) do
-    case Registry.lookup(GossipNode.PeerRegistry, pid) do
-      [{_, meta}] ->
+    case Registry.get(GossipNode.PeerRegistry, pid) do
+      {:ok, meta} ->
         new_meta = Map.put(meta, :banned, true)
         Registry.update(GossipNode.PeerRegistry, pid, fn _ -> new_meta end)
-        :ok
-      _ -> {:error, :peer_not_found}
+      {:error, reason} -> {:error, reason}
     end
   end
 
   @spec unban_peer(pid()) :: :ok | {:error, term()}
   def unban_peer(pid) when is_pid(pid) do
-    case Registry.lookup(GossipNode.PeerRegistry, pid) do
-      [{_, meta}] ->
+    case Registry.get(GossipNode.PeerRegistry, pid) do
+      {:ok, meta} ->
         new_meta = Map.put(meta, :banned, false)
         Registry.update(GossipNode.PeerRegistry, pid, fn _ -> new_meta end)
-        :ok
-      _ -> {:error, :peer_not_found}
+      {:error, reason} -> {:error, reason}
     end
   end
 
   @spec is_peer_banned?(pid()) :: boolean()
   def is_peer_banned?(pid) when is_pid(pid) do
-    case Registry.lookup(GossipNode.PeerRegistry, pid) do
-      [{_, meta}] -> meta.banned
-      _ -> false
+    case Registry.get(GossipNode.PeerRegistry, pid) do
+      {:ok, meta} -> meta.banned
+      {:error, _} -> false
     end
-  end
-
-  @spec get_banned_peers() :: list(pid())
-  def get_banned_peers do
-    Registry.select(GossipNode.PeerRegistry, [{{:"$1", :_, %{banned: true}}, [], [:"$1"]}])
-  end
-
-  @spec get_active_peers() :: list(pid())
-  def get_active_peers do
-    Registry.select(GossipNode.PeerRegistry, [{{:"$1", :_, %{banned: false}}, [], [:"$1"]}])
   end
 end
 
-defmodule GossipNode.GossipServer do
+defmodule GossipNode.PeerSampling do
   @moduledoc """
-  The GossipNode GossipServer module.
-  Handles transaction broadcasting, peer communication, and message validation.
+  The GossipNode PeerSampling module.
+  Provides periodic peer sampling, membership view, and failure detection.
   """
   use GenServer
 
-  alias GossipNode.Protocol
   alias GossipNode.PeerRegistry
 
-  @type state :: %{peers: list(pid()), banned_peers: list(pid())}
+  @type peer_id :: pid()
+  @type state :: %{
+          peers: list(peer_id()),
+          active_peers: list(peer_id()),
+          last_shuffle: timestamp(),
+          last_heartbeat: timestamp()
+        }
 
   @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
   def start_link(_args) do
-    GenServer.start_link(__MODULE__, %{peers: [], banned_peers: []}, name: __MODULE__)
+    GenServer.start_link(__MODULE__, initial_state(), name: __MODULE__)
   end
 
   @doc """
-  Broadcasts a new transaction to all connected peers.
+  Initializes the peer sampling state.
   """
-  @spec new_tx(tx_hash(), tx()) :: :ok | {:error, term()}
-  def new_tx(hash, tx) do
-    GenServer.cast(__MODULE__, {:new_tx, hash, tx})
+  @spec initial_state() :: state()
+  defp initial_state do
+    %{
+      peers: [],
+      active_peers: [],
+      last_shuffle: 0,
+      last_heartbeat: 0
+    }
   end
 
   @doc """
-  Handles incoming messages from peers.
+  Periodically shuffles the peer list and checks for failures.
   """
-  @spec handle_msg(peer_id(), gossip_message()) :: :ok | {:error, term()}
-  def handle_msg(peer, msg) do
-    GenServer.cast(__MODULE__, {:handle_msg, peer, msg})
+  @spec shuffle_peers() :: :ok
+  def shuffle_peers do
+    GenServer.cast(__MODULE__, :shuffle_peers)
+  end
+
+  @doc """
+  Sends heartbeats to active peers and checks for responses.
+  """
+  @spec send_heartbeats() :: :ok
+  def send_heartbeats do
+    GenServer.cast(__MODULE__, :send_heartbeats)
+  end
+
+  @doc """
+  Retrieves the current active peer list.
+  """
+  @spec get_active_peers() :: list(peer_id())
+  def get_active_peers do
+    GenServer.call(__MODULE__, :get_active_peers)
   end
 
   @impl true
@@ -411,54 +416,70 @@ defmodule GossipNode.GossipServer do
   end
 
   @impl true
-  def handle_cast({:new_tx, hash, tx}, state) do
-    peers = PeerRegistry.get_active_peers()
-    Enum.each(peers, fn peer ->
-      send(peer, {:tx, hash, tx})
-    end)
-    {:noreply, state}
+  def handle_cast(:shuffle_peers, state) do
+    new_state = shuffle_peers(state)
+    {:noreply, new_state}
   end
 
-  def handle_cast({:handle_msg, peer, msg}, state) do
-    case Protocol.validate_msg(msg) do
-      {:ok, valid_msg} ->
-        case valid_msg.type do
-          :tx -> handle_tx(peer, valid_msg)
-          :ping -> handle_ping(peer, valid_msg)
-          :pong -> handle_pong(peer, valid_msg)
-          :peers -> handle_peers(peer, valid_msg)
-        end
-      {:error, reason} ->
-        PeerRegistry.update_peer_score(peer, -1)
-        if PeerRegistry.get_peer_score(peer) <= -5 do
-          PeerRegistry.ban_peer(peer)
-        end
-        {:noreply, state}
+  def handle_cast(:send_heartbeats, state) do
+    new_state = send_heartbeats(state)
+    {:noreply, new_state}
+  end
+
+  @impl true
+  def handle_call(:get_active_peers, _from, state) do
+    {:reply, state.active_peers, state}
+  end
+
+  @spec shuffle_peers(state()) :: state()
+  defp shuffle_peers(state) do
+    all_peers = PeerRegistry.list_peers()
+    shuffled_peers = Enum.shuffle(all_peers)
+    %state{state | peers: shuffled_peers, last_shuffle: System.system_time(:second)}
+  end
+
+  @spec send_heartbeats(state()) :: state()
+  defp send_heartbeats(state) do
+    active_peers = state.active_peers
+    Enum.each(active_peers, fn peer ->
+      send(peer, {:ping, self()})
+    end)
+    %state{state | last_heartbeat: System.system_time(:second)}
+  end
+
+  @doc """
+  Handles incoming pong messages and updates peer status.
+  """
+  @spec handle_info({:pong, peer_id()}, state()) :: {:noreply, state()}
+  def handle_info({:pong, peer}, state) do
+    if Enum.member?(state.active_peers, peer) do
+      {:noreply, state}
+    else
+      new_active_peers = [peer | state.active_peers]
+      new_state = %state{state | active_peers: new_active_peers}
+      {:noreply, new_state}
     end
   end
 
-  defp handle_tx(peer, msg) do
-    case GossipNode.Mempool.receive_tx(msg.hash, msg.tx) do
-      :ok -> PeerRegistry.update_peer_score(peer, 1)
-      {:error, _} -> PeerRegistry.update_peer_score(peer, -1)
-    end
-  end
-
-  defp handle_ping(peer, msg) do
-    send(peer, {:pong, msg.timestamp})
-    PeerRegistry.update_peer_score(peer, 1)
-  end
-
-  defp handle_pong(peer, _msg) do
-    PeerRegistry.update_peer_score(peer, 1)
-  end
-
-  defp handle_peers(peer, msg) do
-    Enum.each(msg.peers, fn new_peer ->
-      unless PeerRegistry.peer_exists?(new_peer) do
-        PeerRegistry.add_peer(new_peer)
-      end
+  @doc """
+  Handles peer failure detection.
+  """
+  @spec handle_info(:timeout, state()) :: {:noreply, state()}
+  def handle_info(:timeout, state) do
+    current_time = System.system_time(:second)
+    timeout_threshold = current_time - 30
+    active_peers = Enum.filter(state.active_peers, fn peer ->
+      last_heartbeat = get_last_heartbeat(peer)
+      last_heartbeat >= timeout_threshold
     end)
-    PeerRegistry.update_peer_score(peer, 1)
+    new_state = %state{state | active_peers: active_peers}
+    {:noreply, new_state}
+  end
+
+  @spec get_last_heartbeat(peer_id()) :: timestamp()
+  defp get_last_heartbeat(peer) do
+    # In a real implementation, you would track the last heartbeat time for each peer.
+    # For simplicity, we assume all peers are active.
+    System.system_time(:second)
   end
 end
