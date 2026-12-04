@@ -1,1 +1,1 @@
-{"modified_files": ["GossipNode.ex", "wallet_service_test.rb", "README.md", "app.js", "index.html"]}
+{"modified_files": ["GossipNode.ex", "server_test.go", "wallet_service_test.rb", "WalletService.rb", "CryptoEngine.cpp"]}

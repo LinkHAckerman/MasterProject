@@ -235,141 +235,28 @@ namespace MagnumOpus {
             return proof;
         }
 
-        static bool VerifyProof(const std::string& leafHash, const std::vector<std::string>& proof, const std::string& expectedRoot) {
-            // Simple left‑to‑right verification: each proof element is assumed to be the sibling on the right.
-            // For a production system you would also pass the leaf index or direction bits.
-            std::string computed = leafHash;
-            for (const auto& sibling : proof) {
-                computed = Sha256::ComputeHash(computed + sibling);
+        static bool VerifyProof(const std::string& leafHash, const std::vector<std::string>& proof, const std::string& rootHash) {
+            std::string computedHash = leafHash;
+            for (const auto& siblingHash : proof) {
+                computedHash = Sha256::ComputeHash(computedHash + siblingHash);
             }
-            return computed == expectedRoot;
+            return computedHash == rootHash;
         }
     };
 
-    // -------------------------------------------------------------------------
-    // 2. TRANSACTION & BLOCK MODEL
-    // -------------------------------------------------------------------------
-
-    struct Transaction {
-        std::string from;
-        std::string to;
-        uint64_t amount; // smallest unit (e.g., wei, satoshi)
-        std::string data; // optional payload
-        std::string hash; // cached hash
-        Transaction(const std::string& f, const std::string& t, uint64_t a, const std::string& d = "")
-            : from(f), to(t), amount(a), data(d) {
-            hash = ComputeHash();
-        }
-        std::string ComputeHash() const {
-            std::ostringstream oss;
-            oss << from << to << amount << data;
-            return Sha256::ComputeHash(oss.str());
-        }
-    };
-
-    // Thread‑safe transaction pool using condition variable
-    class TransactionPool {
-    private:
-        std::deque<Transaction> pool_;
-        mutable std::mutex mtx_;
-        std::condition_variable cv_;
-        bool shutdown_ = false;
-    public:
-        void Push(const Transaction& tx) {
-            {
-                std::lock_guard<std::mutex> lk(mtx_);
-                pool_.push_back(tx);
-            }
-            cv_.notify_one();
-        }
-        // Blocks until a transaction is available or shutdown is requested
-        std::optional<Transaction> Pop() {
-            std::unique_lock<std::mutex> lk(mtx_);
-            cv_.wait(lk, [this]{ return !pool_.empty() || shutdown_; });
-            if (shutdown_ && pool_.empty()) return std::nullopt;
-            Transaction tx = std::move(pool_.front());
-            pool_.pop_front();
-            return tx;
-        }
-        void Shutdown() {
-            {
-                std::lock_guard<std::mutex> lk(mtx_);
-                shutdown_ = true;
-            }
-            cv_.notify_all();
-        }
-    };
-
-    struct Block {
-        std::vector<Transaction> transactions;
-        std::string previousHash;
-        uint64_t timestamp; // Unix epoch seconds
-        uint64_t nonce = 0;
-        std::string hash;
-        Block(const std::string& prev, const std::vector<Transaction>& txs)
-            : previousHash(prev), transactions(txs) {
-            timestamp = static_cast<uint64_t>(std::chrono::seconds(std::time(nullptr)).count());
-            hash = ComputeHash();
-        }
-        std::string ComputeMerkleRoot() const {
-            std::vector<std::string> leafHashes;
-            leafHashes.reserve(transactions.size());
-            for (const auto& tx : transactions) {
-                leafHashes.push_back(tx.hash);
-            }
-            return MerkleTree::ComputeRoot(leafHashes);
-        }
-        std::string SerializeHeader() const {
-            std::ostringstream oss;
-            oss << previousHash << timestamp << nonce << ComputeMerkleRoot();
-            return oss.str();
-        }
-        std::string ComputeHash() const {
-            return DoubleSha256::Compute(SerializeHeader());
-        }
-        // Simple proof‑of‑work: find a hash with leading `difficulty` zero bits
-        void Mine(uint32_t difficulty) {
-            std::string targetPrefix(difficulty / 4, '0'); // each hex digit = 4 bits
-            while (true) {
-                hash = ComputeHash();
-                if (hash.compare(0, targetPrefix.size(), targetPrefix) == 0) break;
-                ++nonce;
-            }
-        }
-    };
-
-    // -------------------------------------------------------------------------
-    // 3. SAMPLE USAGE (compiled only in test mode)
-    // -------------------------------------------------------------------------
-
-#ifdef MAGNUM_OPUS_TEST
-    void SampleDemo() {
-        // Create a few dummy transactions
-        Transaction tx1("0xAlice", "0xBob", 1000);
-        Transaction tx2("0xCarol", "0xDave", 2500, "memo:payment");
-        std::vector<Transaction> txs = {tx1, tx2};
-
-        // Genesis block (no previous hash)
-        Block genesis("0x0", txs);
-        std::cout << "Genesis block hash: " << genesis.hash << "\n";
-        std::cout << "Merkle root: " << genesis.ComputeMerkleRoot() << "\n";
-
-        // Mine a new block with difficulty 2 (i.e., hash must start with "00")
-        Block next(genesis.hash, txs);
-        next.Mine(2);
-        std::cout << "Mined block hash: " << next.hash << " (nonce=" << next.nonce << ")\n";
-
-        // Verify Merkle proof for first transaction
-        std::vector<std::string> leafHashes = {tx1.hash, tx2.hash};
-        auto proof = MerkleTree::GenerateProof(leafHashes, 0);
-        bool ok = MerkleTree::VerifyProof(tx1.hash, proof, genesis.ComputeMerkleRoot());
-        std::cout << "Merkle proof verification: " << (ok ? "OK" : "FAIL") << "\n";
-    }
-
+    // Example usage
     int main() {
-        SampleDemo();
+        std::vector<std::string> hashes = {"hash1", "hash2", "hash3", "hash4"};
+        std::string rootHash = MerkleTree::ComputeRoot(hashes);
+        std::cout << "Merkle Root: " << rootHash << std::endl;
+        std::vector<std::string> proof = MerkleTree::GenerateProof(hashes, 2);
+        std::cout << "Merkle Proof: ";
+        for (const auto& hash : proof) {
+            std::cout << hash << " ";
+        }
+        std::cout << std::endl;
+        bool isValid = MerkleTree::VerifyProof(hashes[2], proof, rootHash);
+        std::cout << "Is Proof Valid? " << (isValid ? "Yes" : "No") << std::endl;
         return 0;
     }
-#endif // MAGNUM_OPUS_TEST
-
-} // namespace MagnumOpus
+}
