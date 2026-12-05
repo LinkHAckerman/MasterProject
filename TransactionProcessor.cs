@@ -8,8 +8,6 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Channels;
-using System.Threading.Tasks;
-using Microsoft.Extensions.Logging;
 
 namespace MagnumOpus.Backend.Core
 {
@@ -47,6 +45,9 @@ namespace MagnumOpus.Backend.Core
     // ============================================================================
     public sealed class Transaction
     {
+        private const decimal GasCostPerUnit = 0.00001m;
+        private const decimal MinimumGasCost = 0.0005m;
+
         [JsonPropertyName("id")]
         public string Id { get; set; } = string.Empty;
 
@@ -131,26 +132,13 @@ namespace MagnumOpus.Backend.Core
         public decimal CalculateTotalCost()
         {
             decimal baseCost = Amount + Fee;
-            decimal estimatedGasCost = GasUsed > 0 ? (decimal)GasUsed * 0.00001m : 0.0005m;
+            decimal estimatedGasCost = GasUsed > 0 ? GasUsed * GasCostPerUnit : MinimumGasCost;
             return baseCost + estimatedGasCost;
         }
 
         public bool ValidateNetworkConstraints()
         {
-            if (Amount > 1_000_000m) return false;
-            if (Fee > 10m) return false;
-            if (Amount <= 0) return false;
-            if (Fee < 0) return false;
-            return true;
-        }
-
-        public void UpdateStatus(TransactionStatus newStatus, string reason = "")
-        {
-            Status = newStatus;
-            if (!string.IsNullOrEmpty(reason))
-            {
-                FailureReason = reason;
-            }
+            return IsValid();
         }
 
         /// <summary>
@@ -162,7 +150,7 @@ namespace MagnumOpus.Backend.Core
             if (string.IsNullOrEmpty(privateKey))
                 throw new ArgumentException("Private key must be provided for signing.");
 
-            // Simple deterministic placeholder: hash of (ComputeHash + privateKey)
+            // Deterministic placeholder: hash of (ComputeHash + privateKey)
             using var sha256 = SHA256.Create();
             var combined = Encoding.UTF8.GetBytes(ComputeHash() + privateKey);
             var sigBytes = sha256.ComputeHash(combined);
@@ -175,7 +163,7 @@ namespace MagnumOpus.Backend.Core
         public bool VerifySignature(string publicKey)
         {
             if (string.IsNullOrEmpty(publicKey)) return false;
-            // Recreate the signature using the publicKey (which in this placeholder is the same as privateKey)
+            // Recreate the signature using the publicKey (which in this placeholder is the same format as privateKey)
             using var sha256 = SHA256.Create();
             var combined = Encoding.UTF8.GetBytes(ComputeHash() + publicKey);
             var expected = Convert.ToBase64String(sha256.ComputeHash(combined));
@@ -240,29 +228,25 @@ namespace MagnumOpus.Backend.Core
             if (_disposed) throw new ObjectDisposedException(nameof(TransactionProcessor));
 
             tx.UpdateStatus(TransactionStatus.Queued);
-            await _channel.Writer.WriteAsync(tx, _cts.Token);
-            _logger.LogInformation("Transaction {Id} queued for processing.", tx.Id);
+            var written = await _channel.Writer.WriteAsync(tx).ConfigureAwait(false);
+            if (!written)
+            {
+                _logger.LogWarning("Failed to write transaction to channel - buffer full");
+            }
         }
 
         /// <summary>
-        /// Try to enqueue a transaction without blocking. Returns false if the channel is full.
+        /// Try to enqueue a transaction for processing. Returns false if the processor
+        /// has been disposed; otherwise returns the write success status.
         /// </summary>
         public bool TryEnqueue(Transaction tx)
         {
             if (tx == null) throw new ArgumentNullException(nameof(tx));
+
             if (_disposed) return false;
 
             tx.UpdateStatus(TransactionStatus.Queued);
-            var written = _channel.Writer.TryWrite(tx);
-            if (written)
-            {
-                _logger.LogInformation("Transaction {Id} enqueued via TryEnqueue.", tx.Id);
-            }
-            else
-            {
-                _logger.LogWarning("Failed to enqueue transaction {Id}: channel full.", tx.Id);
-            }
-            return written;
+            return _channel.Writer.TryWrite(tx);
         }
 
         /// <summary>
@@ -273,8 +257,7 @@ namespace MagnumOpus.Backend.Core
         public Transaction? GetProcessed(string id)
         {
             if (string.IsNullOrEmpty(id)) return null;
-            _processedTransactions.TryGetValue(id, out var tx);
-            return tx;
+            return _processedTransactions.TryGetValue(id, out var tx) ? tx : null;
         }
 
         /// <summary>
@@ -293,40 +276,34 @@ namespace MagnumOpus.Backend.Core
 
                     try
                     {
-                        // Simulate processing work
-                        await Task.Delay(_processingDelay, cancellationToken);
-
-                        // Validate the transaction
-                        if (tx.IsValid() && tx.ValidateNetworkConstraints())
+                        if (!tx.IsValid())
                         {
-                            // Simulate signing
-                            tx.Sign("placeholder-private-key");
-
-                            // Update status to confirmed
-                            tx.UpdateStatus(TransactionStatus.Confirmed);
-                            tx.BlockIndex = new Random().Next(1, 1000000);
-                            tx.FeePaid = tx.Fee;
-
-                            // Record as processed
-                            _processedTransactions.TryAdd(tx.Id, tx);
-                        }
-                        else
-                        {
-                            tx.UpdateStatus(TransactionStatus.Failed, "Transaction failed validation");
+                            tx.UpdateStatus(TransactionStatus.Rejected, "Invalid transaction fields");
+                            _logger.LogWarning("Transaction rejected: {Id}", tx.Id);
+                            continue;
                         }
 
-                        // Raise event after processing
-                        TransactionProcessed?.Invoke(tx);
+                        tx.UpdateStatus(TransactionStatus.Processing);
+
+                        // Simulate processing delay
+                        await Task.Delay(_processingDelay, cancellationToken).ConfigureAwait(false);
+
+                        // Simulate successful processing
+                        tx.UpdateStatus(TransactionStatus.Confirmed);
+                        _processedTransactions.TryAdd(tx.Id, tx);
+
+                        TransactionProcessed?.Invoke(tx).GetAwaiter().GetResult();
+                        _logger.LogInformation("Transaction confirmed: {Id}", tx.Id);
                     }
                     catch (OperationCanceledException)
                     {
-                        _logger.LogInformation("Transaction processing cancelled.");
+                        _logger.LogInformation("Transaction processing cancelled: {Id}", tx.Id);
                         throw;
                     }
                     catch (Exception ex)
                     {
-                        _logger.LogError(ex, "Error processing transaction {Id}", tx.Id);
                         tx.UpdateStatus(TransactionStatus.Failed, ex.Message);
+                        _logger.LogError(ex, "Transaction processing failed: {Id}", tx.Id);
                     }
                 }
             }
@@ -336,44 +313,32 @@ namespace MagnumOpus.Backend.Core
             }
             catch (Exception ex)
             {
-                _logger.LogError(ex, "TransactionProcessor background loop terminated unexpectedly");
-            }
-            finally
-            {
-                _logger.LogInformation("TransactionProcessor background loop stopped.");
+                _logger.LogError(ex, "TransactionProcessor background loop terminated unexpectedly.");
             }
         }
 
         /// <summary>
-        /// Attempts to get a previously processed transaction by ID.
-        /// </summary>
-        /// <param name="id">The transaction identifier to look up.</param>
-        /// <param name="tx">When this method returns, contains the transaction if found, or null.</param>
-        /// <returns>true if the transaction was found; otherwise, false.</returns>
-        public bool TryGetProcessedTransaction(string id, out Transaction? tx)
-        {
-            if (string.IsNullOrEmpty(id))
-            {
-                tx = null;
-                return false;
-            }
-            return _processedTransactions.TryGetValue(id, out tx);
-        }
-
-        /// <summary>
-        /// Safely disposes the transaction processor, stopping the background loop
-        /// and releasing all resources.
+        /// Attempts to gracefully dispose the transaction processor, completing
+        /// pending operations before shutdown.
         /// </summary>
         public async ValueTask DisposeAsync()
         {
             if (_disposed) return;
             _disposed = true;
             _cts.Cancel();
-            if (_backgroundTask != null)
+            try
             {
-                await Task.WhenAny(_backgroundTask, Task.Delay(TimeSpan.FromSeconds(3)));
+                if (_channel.Writer.Count > 0)
+                {
+                    _logger.LogWarning("Disposing with {Count} pending transactions", _channel.Writer.Count);
+                }
+                _channel.Writer.Complete();
+                await _backgroundTask.WithCancellation(_cts.Token).ConfigureAwait(false);
             }
-            _channel.Writer.Complete();
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error during TransactionProcessor disposal");
+            }
         }
     }
 }
