@@ -176,63 +176,82 @@
                         </div>
                     </div>
 
-                    <button class="primary-btn" id="swap-execute-btn">Swap</button>
+                    <button class="primary-btn" id="swap-execute-btn">Execute Swap</button>
                 </div>
             </div>
         </div>
 
-        <!-- Right Column: Placeholder for Future Modules -->
+        <!-- Right Column: Quick Actions & Recent Activity -->
         <div class="col-4">
             <div class="card">
                 <div class="card-header">
-                    <h2>Upcoming Features</h2>
+                    <h2>⚡ Quick Actions</h2>
                 </div>
-                <div class="card-body">
-                    <ul>
-                        <li>Cross‑Chain NFT Marketplace</li>
-                        <li>DeFi Yield Optimizer</li>
-                        <li>On‑Chain Governance Dashboard</li>
-                    </ul>
+                <ul class="action-list">
+                    <li><button class="outline-btn" id="deposit-btn">Deposit Funds</button></li>
+                    <li><button class="outline-btn" id="withdraw-btn">Withdraw Funds</button></li>
+                    <li><button class="outline-btn" id="stake-btn">Stake OPUS</button></li>
+                    <li><button class="outline-btn" id="governance-btn">Governance Vote</button></li>
+                </ul>
+            </div>
+            <div class="card margin-top">
+                <div class="card-header">
+                    <h2>🕒 Recent Activity</h2>
+                </div>
+                <div class="activity-feed" id="activity-feed">
+                    <p class="placeholder">Loading recent transactions…</p>
                 </div>
             </div>
         </div>
     </main>
 
+    <!-- Footer -->
     <footer>
         <div class="footer-content">
             <span>© 2026 Magnum Opus. All rights reserved.</span>
-            <nav class="footer-nav">
-                <a href="#">Privacy Policy</a>
-                <a href="#">Terms of Service</a>
-                <a href="#">Contact</a>
-            </nav>
+            <a href="https://github.com/magnum-opus" target="_blank" rel="noopener">GitHub</a>
+            <a href="/privacy.html" target="_blank">Privacy Policy</a>
         </div>
     </footer>
 
-    <!-- Scripts -->
+    <!-- Core Scripts -->
     <script src="app.js"></script>
     <script>
         // Theme toggle logic
         const themeToggle = document.getElementById('theme-toggle');
         const root = document.documentElement;
-        const storedTheme = localStorage.getItem('theme');
-        if (storedTheme) {
-            root.dataset.theme = storedTheme;
+        const currentTheme = localStorage.getItem('theme') || 'dark';
+        if (currentTheme === 'light') {
+            root.classList.remove('dark');
+            root.classList.add('light');
+        } else {
+            root.classList.remove('light');
+            root.classList.add('dark');
         }
         themeToggle.addEventListener('click', () => {
-            const newTheme = root.dataset.theme === 'dark' ? 'light' : 'dark';
-            root.dataset.theme = newTheme;
-            localStorage.setItem('theme', newTheme);
+            if (root.classList.contains('dark')) {
+                root.classList.replace('dark', 'light');
+                localStorage.setItem('theme', 'light');
+            } else {
+                root.classList.replace('light', 'dark');
+                localStorage.setItem('theme', 'dark');
+            }
         });
 
-        // Simple wallet connect mock
+        // Simple wallet connect placeholder
         const connectBtn = document.getElementById('connect-wallet-btn');
         const walletText = document.getElementById('wallet-btn-text');
-        let walletConnected = false;
         connectBtn.addEventListener('click', () => {
-            walletConnected = !walletConnected;
-            walletText.textContent = walletConnected ? 'Disconnect Wallet' : 'Connect Wallet';
-            // In a real implementation you would invoke web3 provider here
+            if (connectBtn.dataset.connected === 'true') {
+                // Disconnect
+                connectBtn.dataset.connected = 'false';
+                walletText.textContent = 'Connect Wallet';
+                // In a real implementation you would also clear state
+            } else {
+                // Mock connect – in production replace with Web3 provider flow
+                connectBtn.dataset.connected = 'true';
+                walletText.textContent = '0x71a4…f89e';
+            }
         });
     </script>
 </body>

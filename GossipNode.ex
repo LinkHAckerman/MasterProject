@@ -314,103 +314,22 @@ end
 defmodule GossipNode.PeerRegistry do
   @moduledoc """
   The GossipNode PeerRegistry module.
-  Manages peer identities, connection states, and rate limiting.
+  Manages peer discovery, connection tracking, and peer sampling.
   """
-  use Registry
+  use GenServer
+
+  alias GossipNode.Protocol
 
   @type peer_id :: pid() | binary()
   @type peer_info :: %{
           required(:id) => peer_id(),
           required(:address) => String.t(),
-          required(:port) => integer(),
-          required(:last_seen) => :calendar.datetime(),
-          required(:rate_limit) => %{
-            required(:tokens) => float(),
-            required(:last_refill) => :calendar.datetime()
-          }
+          required(:port) => pos_integer(),
+          required(:last_seen) => timestamp(),
+          required(:status) => :active | :inactive
         }
 
-  @doc """
-  Registers a new peer with the registry.
-  """
-  @spec register_peer(peer_info()) :: {:ok, peer_id()} | {:error, term()}
-  def register_peer(peer_info) do
-    Registry.create(__MODULE__, peer_info)
-  end
-
-  @doc """
-  Updates peer information in the registry.
-  """
-  @spec update_peer(peer_id(), peer_info()) :: :ok | {:error, term()}
-  def update_peer(id, peer_info) do
-    Registry.update(__MODULE__, id, fn _ -> peer_info end)
-  end
-
-  @doc """
-  Retrieves peer information from the registry.
-  """
-  @spec get_peer(peer_id()) :: {:ok, peer_info()} | {:error, :not_found}
-  def get_peer(id) do
-    Registry.get(__MODULE__, id)
-  end
-
-  @doc """
-  Removes a peer from the registry.
-  """
-  @spec remove_peer(peer_id()) :: :ok | {:error, :not_found}
-  def remove_peer(id) do
-    Registry.delete(__MODULE__, id)
-  end
-
-  @doc """
-  Checks if a peer exists in the registry.
-  """
-  @spec peer_exists?(peer_id()) :: boolean()
-  def peer_exists?(id) do
-    Registry.has_key?(__MODULE__, id)
-  end
-
-  @doc """
-  Refills rate limit tokens for a peer.
-  """
-  @spec refill_rate_limit(peer_id(), float()) :: :ok | {:error, term()}
-  def refill_rate_limit(id, rate) do
-    Registry.update(__MODULE__, id, fn peer_info ->
-      %{peer_info | rate_limit: %{tokens: rate, last_refill: :calendar.universal_time()}}
-    end)
-  end
-
-  @doc """
-  Consumes rate limit tokens for a peer.
-  """
-  @spec consume_rate_limit(peer_id(), float()) :: {:ok, float()} | {:error, :rate_limit_exceeded}
-  def consume_rate_limit(id, tokens) do
-    Registry.update(__MODULE__, id, fn peer_info ->
-      current_tokens = peer_info.rate_limit.tokens
-      if current_tokens >= tokens do
-        new_tokens = current_tokens - tokens
-        %{peer_info | rate_limit: %{tokens: new_tokens, last_refill: peer_info.rate_limit.last_refill}}
-      else
-        {:error, :rate_limit_exceeded}
-      end
-    end)
-  end
-end
-
-defmodule GossipNode.SeenCache do
-  @moduledoc """
-  The GossipNode SeenCache module.
-  Implements a bounded, time-expiring cache for message de-duplication.
-  """
-  use GenServer
-
-  @type tx_hash :: binary()
-  @type timestamp :: non_neg_integer()
-  @type cache_entry :: %{
-          required(:hash) => tx_hash(),
-          required(:timestamp) => timestamp()
-        }
-  @type state :: Map.new(tx_hash(), cache_entry())
+  @type state :: Map.new(peer_id(), peer_info())
 
   @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
   def start_link(_args) do
@@ -418,27 +337,35 @@ defmodule GossipNode.SeenCache do
   end
 
   @doc """
-  Adds a transaction hash to the seen cache.
+  Registers a new peer with the registry.
   """
-  @spec add(tx_hash()) :: :ok
-  def add(hash) do
-    GenServer.cast(__MODULE__, {:add, hash})
+  @spec register_peer(peer_info()) :: :ok | {:error, term()}
+  def register_peer(peer_info) do
+    GenServer.cast(__MODULE__, {:register_peer, peer_info})
   end
 
   @doc """
-  Checks if a transaction hash exists in the seen cache.
+  Updates the status of a peer.
   """
-  @spec contains?(tx_hash()) :: boolean()
-  def contains?(hash) do
-    GenServer.call(__MODULE__, {:contains?, hash})
+  @spec update_peer_status(peer_id(), :active | :inactive) :: :ok | {:error, :not_found}
+  def update_peer_status(id, status) do
+    GenServer.call(__MODULE__, {:update_peer_status, id, status})
   end
 
   @doc """
-  Cleans up expired entries from the seen cache.
+  Retrieves all active peers.
   """
-  @spec cleanup() :: :ok
-  def cleanup do
-    GenServer.cast(__MODULE__, :cleanup)
+  @spec get_active_peers() :: list(peer_info())
+  def get_active_peers do
+    GenServer.call(__MODULE__, :get_active_peers)
+  end
+
+  @doc """
+  Retrieves a peer by its ID.
+  """
+  @spec get_peer(peer_id()) :: {:ok, peer_info()} | {:error, :not_found}
+  def get_peer(id) do
+    GenServer.call(__MODULE__, {:get_peer, id})
   end
 
   @impl true
@@ -448,119 +375,114 @@ defmodule GossipNode.SeenCache do
   end
 
   @impl true
-  def handle_cast({:add, hash}, state) do
-    timestamp = :erlang.system_time(:second)
-    new_state = Map.put(state, hash, %{hash: hash, timestamp: timestamp})
-    {:noreply, new_state}
+  def handle_call({:update_peer_status, id, status}, _from, state) do
+    case Map.get(state, id) do
+      nil -> {:reply, {:error, :not_found}, state}
+      peer_info ->
+        new_peer_info = Map.put(peer_info, :status, status)
+        new_state = Map.put(state, id, new_peer_info)
+        {:reply, :ok, new_state}
+    end
+  end
+
+  def handle_call(:get_active_peers, _from, state) do
+    active_peers = Map.values(state)
+    |> Enum.filter(fn peer_info -> peer_info.status == :active end)
+    {:reply, active_peers, state}
+  end
+
+  def handle_call({:get_peer, id}, _from, state) do
+    case Map.get(state, id) do
+      nil -> {:reply, {:error, :not_found}, state}
+      peer_info -> {:reply, {:ok, peer_info}, state}
+    end
   end
 
   @impl true
-  def handle_call({:contains?, hash}, _from, state) do
-    {:reply, Map.has_key?(state, hash), state}
-  end
-
-  @impl true
-  def handle_cast(:cleanup, state) do
-    current_time = :erlang.system_time(:second)
-    expiration_time = current_time - 3600 # 1 hour expiration
-    new_state = Map.filter(state, fn _hash, %{timestamp: timestamp} -> timestamp >= expiration_time end)
+  def handle_cast({:register_peer, peer_info}, state) do
+    new_state = Map.put(state, peer_info.id, peer_info)
     {:noreply, new_state}
   end
 end
 
-defmodule GossipNode.GossipServer do
+defmodule GossipNode.Supervisor do
   @moduledoc """
-  The GossipNode GossipServer module.
-  Handles message broadcasting, de-duplication, and rate limiting.
+  The GossipNode Supervisor module.
+  Manages the lifecycle of all GossipNode processes with appropriate restart strategies.
+  """
+  use Supervisor
+
+  @impl true
+  @spec init(term()) :: {:ok, {Supervisor.Spec.t(), term()}}
+  def init(_args) do
+    children = [
+      {GossipNode.PeerRegistry, [], restart: :temporary, shutdown: :brutal_kill},
+      {GossipNode.Mempool, [], restart: :temporary, shutdown: :brutal_kill},
+      {GossipNode.GossipServer, [], restart: :temporary, shutdown: :brutal_kill},
+      {GossipNode.PeerDiscovery, [], restart: :temporary, shutdown: :brutal_kill},
+      {GossipNode.PeerConnectionManager, [], restart: :temporary, shutdown: :brutal_kill},
+      {GossipNode.PeerSampling, [], restart: :temporary, shutdown: :brutal_kill},
+      {GossipNode.AntiEntropy, [], restart: :temporary, shutdown: :brutal_kill}
+    ]
+
+    opts = [strategy: :one_for_one, name: __MODULE__]
+    Supervisor.init(children, opts)
+  end
+end
+
+defmodule GossipNode.DynamicSupervisor do
+  @moduledoc """
+  The GossipNode DynamicSupervisor module.
+  Manages dynamically spawned processes with appropriate restart strategies.
+  """
+  use DynamicSupervisor
+
+  @impl true
+  @spec init(term()) :: {:ok, {DynamicSupervisor.Spec.t(), term()}}
+  def init(_args) do
+    opts = [strategy: :one_for_one, name: __MODULE__]
+    DynamicSupervisor.init(opts)
+  end
+
+  @doc """
+  Starts a new dynamic process with the given module and arguments.
+  """
+  @spec start_child(module(), list()) :: {:ok, pid()} | {:error, term()}
+  def start_child(module, args) do
+    DynamicSupervisor.start_child(__MODULE__, {module, args, restart: :temporary, shutdown: :brutal_kill})
+  end
+end
+
+defmodule GossipNode.GracefulShutdown do
+  @moduledoc """
+  The GossipNode GracefulShutdown module.
+  Handles graceful shutdown of the GossipNode system.
   """
   use GenServer
 
-  alias GossipNode.Protocol
-  alias GossipNode.SeenCache
-  alias GossipNode.PeerRegistry
-
-  @type peer_id :: pid() | binary()
-  @type tx_hash :: binary()
-  @type tx :: map()
-  @type state :: %{
-          required(:peers) => Map.new(peer_id(), peer_id()),
-          required(:seen_cache) => SeenCache.pid()
-        }
-
   @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
   def start_link(_args) do
-    seen_cache = SeenCache.start_link([])
-    GenServer.start_link(__MODULE__, %{peers: Map.new(), seen_cache: seen_cache}, name: __MODULE__)
+    GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
   end
 
   @doc """
-  Adds a peer to the gossip server.
+  Initiates the graceful shutdown process.
   """
-  @spec add_peer(peer_id()) :: :ok
-  def add_peer(peer_id) do
-    GenServer.cast(__MODULE__, {:add_peer, peer_id})
-  end
-
-  @doc """
-  Removes a peer from the gossip server.
-  """
-  @spec remove_peer(peer_id()) :: :ok
-  def remove_peer(peer_id) do
-    GenServer.cast(__MODULE__, {:remove_peer, peer_id})
-  end
-
-  @doc """
-  Broadcasts a transaction to all peers.
-  """
-  @spec broadcast_tx(tx_hash(), tx()) :: :ok | {:error, term()}
-  def broadcast_tx(hash, tx) do
-    GenServer.cast(__MODULE__, {:broadcast_tx, hash, tx})
-  end
-
-  @doc """
-  Handles a new transaction from a peer.
-  """
-  @spec new_tx(tx_hash(), tx()) :: :ok | {:error, term()}
-  def new_tx(hash, tx) do
-    GenServer.cast(__MODULE__, {:new_tx, hash, tx})
+  @spec shutdown() :: :ok
+  def shutdown do
+    GenServer.call(__MODULE__, :shutdown)
   end
 
   @impl true
-  @spec init(state()) :: {:ok, state()}
+  @spec init(term()) :: {:ok, term()}
   def init(state) do
     {:ok, state}
   end
 
   @impl true
-  def handle_cast({:add_peer, peer_id}, state) do
-    new_state = Map.put(state.peers, peer_id, peer_id)
-    {:noreply, %{state | peers: new_state}}
-  end
-
-  @impl true
-  def handle_cast({:remove_peer, peer_id}, state) do
-    new_state = Map.delete(state.peers, peer_id)
-    {:noreply, %{state | peers: new_state}}
-  end
-
-  @impl true
-  def handle_cast({:broadcast_tx, hash, tx}, state) do
-    SeenCache.add(state.seen_cache, hash)
-    Enum.each(state.peers, fn peer_id ->
-      PeerRegistry.consume_rate_limit(peer_id, 1.0)
-      send(peer_id, {:tx, hash, tx})
-    end)
-    {:noreply, state}
-  end
-
-  @impl true
-  def handle_cast({:new_tx, hash, tx}, state) do
-    case SeenCache.contains?(state.seen_cache, hash) do
-      true -> {:noreply, state}
-      false ->
-        SeenCache.add(state.seen_cache, hash)
-        GossipNode.Mempool.receive_tx(hash, tx)
-        {:noreply, state}
-    end
+  def handle_call(:shutdown, _from, _state) do
+    :ok = Supervisor.stop(GossipNode.Supervisor)
+    :ok = DynamicSupervisor.stop(GossipNode.DynamicSupervisor)
+    {:stop, :normal, :ok}
   end
 end
