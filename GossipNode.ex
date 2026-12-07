@@ -314,7 +314,7 @@ end
 defmodule GossipNode.PeerRegistry do
   @moduledoc """
   The GossipNode PeerRegistry module.
-  Manages peer discovery, connection tracking, and peer sampling.
+  Manages peer identities, connection states, and peer metadata.
   """
   use GenServer
 
@@ -323,10 +323,11 @@ defmodule GossipNode.PeerRegistry do
   @type peer_id :: pid() | binary()
   @type peer_info :: %{
           required(:id) => peer_id(),
-          required(:address) => String.t(),
+          required(:address) => binary(),
           required(:port) => pos_integer(),
           required(:last_seen) => timestamp(),
-          required(:status) => :active | :inactive
+          optional(:version) => binary(),
+          optional(:metadata) => map()
         }
 
   @type state :: Map.new(peer_id(), peer_info())
@@ -341,31 +342,45 @@ defmodule GossipNode.PeerRegistry do
   """
   @spec register_peer(peer_info()) :: :ok | {:error, term()}
   def register_peer(peer_info) do
-    GenServer.cast(__MODULE__, {:register_peer, peer_info})
+    case Protocol.validate_peer_info(peer_info) do
+      :ok -> GenServer.call(__MODULE__, {:register_peer, peer_info})
+      {:error, reason} -> {:error, reason}
+    end
   end
 
   @doc """
-  Updates the status of a peer.
+  Updates an existing peer's information.
   """
-  @spec update_peer_status(peer_id(), :active | :inactive) :: :ok | {:error, :not_found}
-  def update_peer_status(id, status) do
-    GenServer.call(__MODULE__, {:update_peer_status, id, status})
+  @spec update_peer(peer_id(), peer_info()) :: :ok | {:error, term()}
+  def update_peer(id, peer_info) do
+    case Protocol.validate_peer_info(peer_info) do
+      :ok -> GenServer.call(__MODULE__, {:update_peer, id, peer_info})
+      {:error, reason} -> {:error, reason}
+    end
   end
 
   @doc """
-  Retrieves all active peers.
-  """
-  @spec get_active_peers() :: list(peer_info())
-  def get_active_peers do
-    GenServer.call(__MODULE__, :get_active_peers)
-  end
-
-  @doc """
-  Retrieves a peer by its ID.
+  Retrieves a peer's information by ID.
   """
   @spec get_peer(peer_id()) :: {:ok, peer_info()} | {:error, :not_found}
   def get_peer(id) do
     GenServer.call(__MODULE__, {:get_peer, id})
+  end
+
+  @doc """
+  Retrieves all known peers.
+  """
+  @spec get_peers() :: list(peer_info())
+  def get_peers do
+    GenServer.call(__MODULE__, :get_peers)
+  end
+
+  @doc """
+  Removes a peer from the registry.
+  """
+  @spec remove_peer(peer_id()) :: :ok | {:error, :not_found}
+  def remove_peer(id) do
+    GenServer.call(__MODULE__, {:remove_peer, id})
   end
 
   @impl true
@@ -375,114 +390,42 @@ defmodule GossipNode.PeerRegistry do
   end
 
   @impl true
-  def handle_call({:update_peer_status, id, status}, _from, state) do
-    case Map.get(state, id) do
-      nil -> {:reply, {:error, :not_found}, state}
-      peer_info ->
-        new_peer_info = Map.put(peer_info, :status, status)
-        new_state = Map.put(state, id, new_peer_info)
-        {:reply, :ok, new_state}
+  def handle_call({:register_peer, peer_info}, _from, state) do
+    id = peer_info.id
+    if Map.has_key?(state, id) do
+      {:reply, {:error, :duplicate}, state}
+    else
+      new_state = Map.put(state, id, peer_info)
+      {:reply, :ok, new_state}
     end
   end
 
-  def handle_call(:get_active_peers, _from, state) do
-    active_peers = Map.values(state)
-    |> Enum.filter(fn peer_info -> peer_info.status == :active end)
-    {:reply, active_peers, state}
+  def handle_call({:update_peer, id, peer_info}, _from, state) do
+    if Map.has_key?(state, id) do
+      new_state = Map.put(state, id, peer_info)
+      {:reply, :ok, new_state}
+    else
+      {:reply, {:error, :not_found}, state}
+    end
   end
 
   def handle_call({:get_peer, id}, _from, state) do
-    case Map.get(state, id) do
-      nil -> {:reply, {:error, :not_found}, state}
-      peer_info -> {:reply, {:ok, peer_info}, state}
+    case Map.fetch(state, id) do
+      {:ok, peer_info} -> {:reply, {:ok, peer_info}, state}
+      :error -> {:reply, {:error, :not_found}, state}
     end
   end
 
-  @impl true
-  def handle_cast({:register_peer, peer_info}, state) do
-    new_state = Map.put(state, peer_info.id, peer_info)
-    {:noreply, new_state}
-  end
-end
-
-defmodule GossipNode.Supervisor do
-  @moduledoc """
-  The GossipNode Supervisor module.
-  Manages the lifecycle of all GossipNode processes with appropriate restart strategies.
-  """
-  use Supervisor
-
-  @impl true
-  @spec init(term()) :: {:ok, {Supervisor.Spec.t(), term()}}
-  def init(_args) do
-    children = [
-      {GossipNode.PeerRegistry, [], restart: :temporary, shutdown: :brutal_kill},
-      {GossipNode.Mempool, [], restart: :temporary, shutdown: :brutal_kill},
-      {GossipNode.GossipServer, [], restart: :temporary, shutdown: :brutal_kill},
-      {GossipNode.PeerDiscovery, [], restart: :temporary, shutdown: :brutal_kill},
-      {GossipNode.PeerConnectionManager, [], restart: :temporary, shutdown: :brutal_kill},
-      {GossipNode.PeerSampling, [], restart: :temporary, shutdown: :brutal_kill},
-      {GossipNode.AntiEntropy, [], restart: :temporary, shutdown: :brutal_kill}
-    ]
-
-    opts = [strategy: :one_for_one, name: __MODULE__]
-    Supervisor.init(children, opts)
-  end
-end
-
-defmodule GossipNode.DynamicSupervisor do
-  @moduledoc """
-  The GossipNode DynamicSupervisor module.
-  Manages dynamically spawned processes with appropriate restart strategies.
-  """
-  use DynamicSupervisor
-
-  @impl true
-  @spec init(term()) :: {:ok, {DynamicSupervisor.Spec.t(), term()}}
-  def init(_args) do
-    opts = [strategy: :one_for_one, name: __MODULE__]
-    DynamicSupervisor.init(opts)
+  def handle_call(:get_peers, _from, state) do
+    {:reply, Map.values(state), state}
   end
 
-  @doc """
-  Starts a new dynamic process with the given module and arguments.
-  """
-  @spec start_child(module(), list()) :: {:ok, pid()} | {:error, term()}
-  def start_child(module, args) do
-    DynamicSupervisor.start_child(__MODULE__, {module, args, restart: :temporary, shutdown: :brutal_kill})
-  end
-end
-
-defmodule GossipNode.GracefulShutdown do
-  @moduledoc """
-  The GossipNode GracefulShutdown module.
-  Handles graceful shutdown of the GossipNode system.
-  """
-  use GenServer
-
-  @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
-  def start_link(_args) do
-    GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
-  end
-
-  @doc """
-  Initiates the graceful shutdown process.
-  """
-  @spec shutdown() :: :ok
-  def shutdown do
-    GenServer.call(__MODULE__, :shutdown)
-  end
-
-  @impl true
-  @spec init(term()) :: {:ok, term()}
-  def init(state) do
-    {:ok, state}
-  end
-
-  @impl true
-  def handle_call(:shutdown, _from, _state) do
-    :ok = Supervisor.stop(GossipNode.Supervisor)
-    :ok = DynamicSupervisor.stop(GossipNode.DynamicSupervisor)
-    {:stop, :normal, :ok}
+  def handle_call({:remove_peer, id}, _from, state) do
+    if Map.has_key?(state, id) do
+      new_state = Map.delete(state, id)
+      {:reply, :ok, new_state}
+    else
+      {:reply, {:error, :not_found}, state}
+    end
   end
 end
