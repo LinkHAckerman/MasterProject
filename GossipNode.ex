@@ -314,7 +314,7 @@ end
 defmodule GossipNode.PeerRegistry do
   @moduledoc """
   The GossipNode PeerRegistry module.
-  Manages peer identities, connection states, and peer metadata.
+  Manages peer discovery, connection tracking, and peer sampling.
   """
   use GenServer
 
@@ -323,18 +323,17 @@ defmodule GossipNode.PeerRegistry do
   @type peer_id :: pid() | binary()
   @type peer_info :: %{
           required(:id) => peer_id(),
-          required(:address) => binary(),
+          required(:address) => String.t(),
           required(:port) => pos_integer(),
           required(:last_seen) => timestamp(),
-          optional(:version) => binary(),
-          optional(:metadata) => map()
+          optional(:version) => String.t(),
+          optional(:capabilities) => list(atom())
         }
-
-  @type state :: Map.new(peer_id(), peer_info())
+  @type state :: Map.t(peer_id(), peer_info())
 
   @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
   def start_link(_args) do
-    GenServer.start_link(__MODULE__, Map.new(), name: __MODULE__)
+    GenServer.start_link(__MODULE__, %Map{}, name: __MODULE__)
   end
 
   @doc """
@@ -343,32 +342,21 @@ defmodule GossipNode.PeerRegistry do
   @spec register_peer(peer_info()) :: :ok | {:error, term()}
   def register_peer(peer_info) do
     case Protocol.validate_peer_info(peer_info) do
-      :ok -> GenServer.call(__MODULE__, {:register_peer, peer_info})
+      :ok -> GenServer.cast(__MODULE__, {:register_peer, peer_info})
       {:error, reason} -> {:error, reason}
     end
   end
 
   @doc """
-  Updates an existing peer's information.
+  Updates the last seen timestamp for a peer.
   """
-  @spec update_peer(peer_id(), peer_info()) :: :ok | {:error, term()}
-  def update_peer(id, peer_info) do
-    case Protocol.validate_peer_info(peer_info) do
-      :ok -> GenServer.call(__MODULE__, {:update_peer, id, peer_info})
-      {:error, reason} -> {:error, reason}
-    end
+  @spec update_peer_last_seen(peer_id()) :: :ok | {:error, :peer_not_found}
+  def update_peer_last_seen(peer_id) do
+    GenServer.cast(__MODULE__, {:update_peer_last_seen, peer_id})
   end
 
   @doc """
-  Retrieves a peer's information by ID.
-  """
-  @spec get_peer(peer_id()) :: {:ok, peer_info()} | {:error, :not_found}
-  def get_peer(id) do
-    GenServer.call(__MODULE__, {:get_peer, id})
-  end
-
-  @doc """
-  Retrieves all known peers.
+  Retrieves all known peers from the registry.
   """
   @spec get_peers() :: list(peer_info())
   def get_peers do
@@ -376,11 +364,19 @@ defmodule GossipNode.PeerRegistry do
   end
 
   @doc """
+  Retrieves a specific peer by ID.
+  """
+  @spec get_peer(peer_id()) :: {:ok, peer_info()} | {:error, :peer_not_found}
+  def get_peer(peer_id) do
+    GenServer.call(__MODULE__, {:get_peer, peer_id})
+  end
+
+  @doc """
   Removes a peer from the registry.
   """
-  @spec remove_peer(peer_id()) :: :ok | {:error, :not_found}
-  def remove_peer(id) do
-    GenServer.call(__MODULE__, {:remove_peer, id})
+  @spec remove_peer(peer_id()) :: :ok | {:error, :peer_not_found}
+  def remove_peer(peer_id) do
+    GenServer.cast(__MODULE__, {:remove_peer, peer_id})
   end
 
   @impl true
@@ -390,29 +386,18 @@ defmodule GossipNode.PeerRegistry do
   end
 
   @impl true
-  def handle_call({:register_peer, peer_info}, _from, state) do
-    id = peer_info.id
-    if Map.has_key?(state, id) do
-      {:reply, {:error, :duplicate}, state}
-    else
-      new_state = Map.put(state, id, peer_info)
-      {:reply, :ok, new_state}
-    end
+  def handle_cast({:register_peer, peer_info}, state) do
+    new_state = Map.put(state, peer_info.id, peer_info)
+    {:noreply, new_state}
   end
 
-  def handle_call({:update_peer, id, peer_info}, _from, state) do
-    if Map.has_key?(state, id) do
-      new_state = Map.put(state, id, peer_info)
-      {:reply, :ok, new_state}
-    else
-      {:reply, {:error, :not_found}, state}
-    end
-  end
-
-  def handle_call({:get_peer, id}, _from, state) do
-    case Map.fetch(state, id) do
-      {:ok, peer_info} -> {:reply, {:ok, peer_info}, state}
-      :error -> {:reply, {:error, :not_found}, state}
+  def handle_cast({:update_peer_last_seen, peer_id}, state) do
+    case Map.get(state, peer_id) do
+      nil -> {:noreply, state}
+      peer_info ->
+        updated_info = Map.put(peer_info, :last_seen, System.system_time(:second))
+        new_state = Map.put(state, peer_id, updated_info)
+        {:noreply, new_state}
     end
   end
 
@@ -420,12 +405,517 @@ defmodule GossipNode.PeerRegistry do
     {:reply, Map.values(state), state}
   end
 
-  def handle_call({:remove_peer, id}, _from, state) do
-    if Map.has_key?(state, id) do
-      new_state = Map.delete(state, id)
-      {:reply, :ok, new_state}
+  def handle_call({:get_peer, peer_id}, _from, state) do
+    case Map.get(state, peer_id) do
+      nil -> {:reply, {:error, :peer_not_found}, state}
+      peer_info -> {:reply, {:ok, peer_info}, state}
+    end
+  end
+
+  def handle_cast({:remove_peer, peer_id}, state) do
+    new_state = Map.delete(state, peer_id)
+    {:noreply, new_state}
+  end
+
+  @doc """
+  Validates peer information structure.
+  """
+  @spec validate_peer_info(term()) :: :ok | {:error, atom()}
+  def validate_peer_info(%{} = peer_info) do
+    with :ok <- Protocol.check_field(peer_info, :id, &Protocol.valid_peer_id?/1),
+         :ok <- Protocol.check_field(peer_info, :address, &is_binary/1),
+         :ok <- Protocol.check_field(peer_info, :port, fn v -> is_integer(v) and v > 0 and v < 65536 end),
+         :ok <- Protocol.check_field(peer_info, :last_seen, &is_integer/1) do
+      :ok
     else
-      {:reply, {:error, :not_found}, state}
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  def validate_peer_info(_), do: {:error, :invalid_peer_info_format}
+end
+
+defmodule GossipNode.GossipServer do
+  @moduledoc """
+  The GossipNode GossipServer module.
+  Handles transaction gossip and broadcast between peers.
+  """
+  use GenServer
+
+  alias GossipNode.Protocol
+
+  @type tx_hash :: binary()
+  @type tx :: map()
+  @type peer_id :: pid() | binary()
+  @type state :: %{
+          required(:txs) => Map.t(tx_hash(), tx()),
+          required(:peers) => Map.t(peer_id(), peer_id())
+        }
+
+  @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
+  def start_link(_args) do
+    GenServer.start_link(__MODULE__, %{
+      txs: %Map{},
+      peers: %Map{}
+    }, name: __MODULE__)
+  end
+
+  @doc """
+  Broadcasts a new transaction to all connected peers.
+  """
+  @spec new_tx(tx_hash(), tx()) :: :ok | {:error, term()}
+  def new_tx(hash, tx) do
+    case Protocol.validate_tx_payload(tx) do
+      :ok -> GenServer.cast(__MODULE__, {:new_tx, hash, tx})
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Registers a new peer connection.
+  """
+  @spec register_peer(peer_id()) :: :ok | {:error, term()}
+  def register_peer(peer_id) do
+    case Protocol.valid_peer_id?(peer_id) do
+      true -> GenServer.cast(__MODULE__, {:register_peer, peer_id})
+      false -> {:error, :invalid_peer_id}
+    end
+  end
+
+  @doc """
+  Removes a peer connection.
+  """
+  @spec remove_peer(peer_id()) :: :ok | {:error, term()}
+  def remove_peer(peer_id) do
+    case Protocol.valid_peer_id?(peer_id) do
+      true -> GenServer.cast(__MODULE__, {:remove_peer, peer_id})
+      false -> {:error, :invalid_peer_id}
+    end
+  end
+
+  @impl true
+  @spec init(state()) :: {:ok, state()}
+  def init(state) do
+    {:ok, state}
+  end
+
+  @impl true
+  def handle_cast({:new_tx, hash, tx}, state) do
+    new_state = Map.put(state.txs, hash, tx)
+    {:noreply, new_state}
+  end
+
+  def handle_cast({:register_peer, peer_id}, state) do
+    new_state = Map.put(state.peers, peer_id, peer_id)
+    {:noreply, new_state}
+  end
+
+  def handle_cast({:remove_peer, peer_id}, state) do
+    new_state = Map.delete(state.peers, peer_id)
+    {:noreply, new_state}
+  end
+
+  @doc """
+  Broadcasts a transaction to all connected peers.
+  """
+  @spec broadcast_tx(tx_hash(), tx()) :: :ok | {:error, term()}
+  def broadcast_tx(hash, tx) do
+    peers = Map.values(state.peers)
+    Enum.each(peers, fn peer_id ->
+      GossipNode.PeerConnectionManager.send_tx(peer_id, hash, tx)
+    end)
+    :ok
+  end
+end
+
+defmodule GossipNode.PeerDiscovery do
+  @moduledoc """
+  The GossipNode PeerDiscovery module.
+  Handles peer discovery and connection initiation.
+  """
+  use GenServer
+
+  alias GossipNode.Protocol
+
+  @type peer_id :: pid() | binary()
+  @type peer_info :: %{
+          required(:id) => peer_id(),
+          required(:address) => String.t(),
+          required(:port) => pos_integer()
+        }
+  @type state :: %{
+          required(:known_peers) => Map.t(peer_id(), peer_info()),
+          required(:discovered_peers) => Map.t(peer_id(), peer_info())
+        }
+
+  @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
+  def start_link(_args) do
+    GenServer.start_link(__MODULE__, %{
+      known_peers: %Map{},
+      discovered_peers: %Map{}
+    }, name: __MODULE__)
+  end
+
+  @doc """
+  Adds a known peer to the registry.
+  """
+  @spec add_known_peer(peer_info()) :: :ok | {:error, term()}
+  def add_known_peer(peer_info) do
+    case Protocol.validate_peer_info(peer_info) do
+      :ok -> GenServer.cast(__MODULE__, {:add_known_peer, peer_info})
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Adds a discovered peer to the registry.
+  """
+  @spec add_discovered_peer(peer_info()) :: :ok | {:error, term()}
+  def add_discovered_peer(peer_info) do
+    case Protocol.validate_peer_info(peer_info) do
+      :ok -> GenServer.cast(__MODULE__, {:add_discovered_peer, peer_info})
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Retrieves all known peers.
+  """
+  @spec get_known_peers() :: list(peer_info())
+  def get_known_peers do
+    GenServer.call(__MODULE__, :get_known_peers)
+  end
+
+  @doc """
+  Retrieves all discovered peers.
+  """
+  @spec get_discovered_peers() :: list(peer_info())
+  def get_discovered_peers do
+    GenServer.call(__MODULE__, :get_discovered_peers)
+  end
+
+  @impl true
+  @spec init(state()) :: {:ok, state()}
+  def init(state) do
+    {:ok, state}
+  end
+
+  @impl true
+  def handle_cast({:add_known_peer, peer_info}, state) do
+    new_state = Map.put(state.known_peers, peer_info.id, peer_info)
+    {:noreply, new_state}
+  end
+
+  def handle_cast({:add_discovered_peer, peer_info}, state) do
+    new_state = Map.put(state.discovered_peers, peer_info.id, peer_info)
+    {:noreply, new_state}
+  end
+
+  def handle_call(:get_known_peers, _from, state) do
+    {:reply, Map.values(state.known_peers), state}
+  end
+
+  def handle_call(:get_discovered_peers, _from, state) do
+    {:reply, Map.values(state.discovered_peers), state}
+  end
+end
+
+defmodule GossipNode.PeerConnectionManager do
+  @moduledoc """
+  The GossipNode PeerConnectionManager module.
+  Manages peer connections and message handling.
+  """
+  use GenServer
+
+  alias GossipNode.Protocol
+
+  @type peer_id :: pid() | binary()
+  @type connection :: %{
+          required(:peer_id) => peer_id(),
+          required(:socket) => :gen_tcp.tcp_socket(),
+          required(:last_activity) => timestamp()
+        }
+  @type state :: Map.t(peer_id(), connection())
+
+  @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
+  def start_link(_args) do
+    GenServer.start_link(__MODULE__, %Map{}, name: __MODULE__)
+  end
+
+  @doc """
+  Establishes a new peer connection.
+  """
+  @spec connect(peer_id(), String.t(), pos_integer()) :: :ok | {:error, term()}
+  def connect(peer_id, address, port) do
+    case Protocol.valid_peer_id?(peer_id) do
+      true -> GenServer.call(__MODULE__, {:connect, peer_id, address, port})
+      false -> {:error, :invalid_peer_id}
+    end
+  end
+
+  @doc """
+  Disconnects a peer.
+  """
+  @spec disconnect(peer_id()) :: :ok | {:error, term()}
+  def disconnect(peer_id) do
+    case Protocol.valid_peer_id?(peer_id) do
+      true -> GenServer.cast(__MODULE__, {:disconnect, peer_id})
+      false -> {:error, :invalid_peer_id}
+    end
+  end
+
+  @doc """
+  Sends a transaction to a peer.
+  """
+  @spec send_tx(peer_id(), tx_hash(), tx()) :: :ok | {:error, term()}
+  def send_tx(peer_id, hash, tx) do
+    case Protocol.validate_tx_payload(tx) do
+      :ok -> GenServer.cast(__MODULE__, {:send_tx, peer_id, hash, tx})
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @impl true
+  @spec init(state()) :: {:ok, state()}
+  def init(state) do
+    {:ok, state}
+  end
+
+  @impl true
+  def handle_call({:connect, peer_id, address, port}, _from, state) do
+    case :gen_tcp.connect(address, port, [:binary, packet: :line, active: false]) do
+      {:ok, socket} ->
+        connection = %{
+          peer_id: peer_id,
+          socket: socket,
+          last_activity: System.system_time(:second)
+        }
+        new_state = Map.put(state, peer_id, connection)
+        {:reply, :ok, new_state}
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
+  def handle_cast({:disconnect, peer_id}, state) do
+    case Map.get(state, peer_id) do
+      nil -> {:noreply, state}
+      connection ->
+        :gen_tcp.close(connection.socket)
+        new_state = Map.delete(state, peer_id)
+        {:noreply, new_state}
+    end
+  end
+
+  def handle_cast({:send_tx, peer_id, hash, tx}, state) do
+    case Map.get(state, peer_id) do
+      nil -> {:noreply, state}
+      connection ->
+        message = Protocol.encode(%{
+          type: :tx,
+          hash: hash,
+          tx: tx,
+          ttl: 5
+        })
+        case message do
+          {:ok, binary} ->
+            :gen_tcp.send(connection.socket, binary <> "\n")
+            updated_connection = Map.put(connection, :last_activity, System.system_time(:second))
+            new_state = Map.put(state, peer_id, updated_connection)
+            {:noreply, new_state}
+          {:error, reason} -> {:noreply, state}
+        end
+    end
+  end
+end
+
+defmodule GossipNode.PeerSampling do
+  @moduledoc """
+  The GossipNode PeerSampling module.
+  Handles peer sampling and selection for gossip propagation.
+  """
+  use GenServer
+
+  alias GossipNode.Protocol
+
+  @type peer_id :: pid() | binary()
+  @type peer_info :: %{
+          required(:id) => peer_id(),
+          required(:address) => String.t(),
+          required(:port) => pos_integer()
+        }
+  @type state :: %{
+          required(:peers) => Map.t(peer_id(), peer_info()),
+          required(:sample_size) => pos_integer()
+        }
+
+  @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
+  def start_link(_args) do
+    GenServer.start_link(__MODULE__, %{
+      peers: %Map{},
+      sample_size: 5
+    }, name: __MODULE__)
+  end
+
+  @doc """
+  Adds a peer to the sampling pool.
+  """
+  @spec add_peer(peer_info()) :: :ok | {:error, term()}
+  def add_peer(peer_info) do
+    case Protocol.validate_peer_info(peer_info) do
+      :ok -> GenServer.cast(__MODULE__, {:add_peer, peer_info})
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Removes a peer from the sampling pool.
+  """
+  @spec remove_peer(peer_id()) :: :ok | {:error, term()}
+  def remove_peer(peer_id) do
+    case Protocol.valid_peer_id?(peer_id) do
+      true -> GenServer.cast(__MODULE__, {:remove_peer, peer_id})
+      false -> {:error, :invalid_peer_id}
+    end
+  end
+
+  @doc """
+  Samples a subset of peers for gossip propagation.
+  """
+  @spec sample_peers() :: list(peer_info())
+  def sample_peers do
+    GenServer.call(__MODULE__, :sample_peers)
+  end
+
+  @impl true
+  @spec init(state()) :: {:ok, state()}
+  def init(state) do
+    {:ok, state}
+  end
+
+  @impl true
+  def handle_cast({:add_peer, peer_info}, state) do
+    new_state = Map.put(state.peers, peer_info.id, peer_info)
+    {:noreply, new_state}
+  end
+
+  def handle_cast({:remove_peer, peer_id}, state) do
+    new_state = Map.delete(state.peers, peer_id)
+    {:noreply, new_state}
+  end
+
+  def handle_call(:sample_peers, _from, state) do
+    peers = Map.values(state.peers)
+    sample_size = min(state.sample_size, length(peers))
+    sampled_peers = Enum.take(peers, sample_size)
+    {:reply, sampled_peers, state}
+  end
+end
+
+defmodule GossipNode.AntiEntropy do
+  @moduledoc """
+  The GossipNode AntiEntropy module.
+  Handles periodic synchronization of transaction hashes between peers.
+  """
+  use GenServer
+
+  alias GossipNode.Protocol
+
+  @type tx_hash :: binary()
+  @type peer_id :: pid() | binary()
+  @type state :: %{
+          required(:tx_hashes) => MapSet.t(tx_hash()),
+          required(:peers) => Map.t(peer_id(), peer_id())
+        }
+
+  @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
+  def start_link(_args) do
+    GenServer.start_link(__MODULE__, %{
+      tx_hashes: MapSet.new(),
+      peers: %Map{}
+    }, name: __MODULE__)
+  end
+
+  @doc """
+  Adds a transaction hash to the known set.
+  """
+  @spec add_tx_hash(tx_hash()) :: :ok | {:error, term()}
+  def add_tx_hash(hash) do
+    case is_binary(hash) do
+      true -> GenServer.cast(__MODULE__, {:add_tx_hash, hash})
+      false -> {:error, :invalid_tx_hash}
+    end
+  end
+
+  @doc """
+  Adds a peer to the synchronization pool.
+  """
+  @spec add_peer(peer_id()) :: :ok | {:error, term()}
+  def add_peer(peer_id) do
+    case Protocol.valid_peer_id?(peer_id) do
+      true -> GenServer.cast(__MODULE__, {:add_peer, peer_id})
+      false -> {:error, :invalid_peer_id}
+    end
+  end
+
+  @doc """
+  Removes a peer from the synchronization pool.
+  """
+  @spec remove_peer(peer_id()) :: :ok | {:error, term()}
+  def remove_peer(peer_id) do
+    case Protocol.valid_peer_id?(peer_id) do
+      true -> GenServer.cast(__MODULE__, {:remove_peer, peer_id})
+      false -> {:error, :invalid_peer_id}
+    end
+  end
+
+  @doc """
+  Synchronizes transaction hashes with a peer.
+  """
+  @spec sync_with_peer(peer_id()) :: :ok | {:error, term()}
+  def sync_with_peer(peer_id) do
+    case Protocol.valid_peer_id?(peer_id) do
+      true -> GenServer.call(__MODULE__, {:sync_with_peer, peer_id})
+      false -> {:error, :invalid_peer_id}
+    end
+  end
+
+  @impl true
+  @spec init(state()) :: {:ok, state()}
+  def init(state) do
+    {:ok, state}
+  end
+
+  @impl true
+  def handle_cast({:add_tx_hash, hash}, state) do
+    new_state = Map.put(state, :tx_hashes, MapSet.put(state.tx_hashes, hash))
+    {:noreply, new_state}
+  end
+
+  def handle_cast({:add_peer, peer_id}, state) do
+    new_state = Map.put(state.peers, peer_id, peer_id)
+    {:noreply, new_state}
+  end
+
+  def handle_cast({:remove_peer, peer_id}, state) do
+    new_state = Map.delete(state.peers, peer_id)
+    {:noreply, new_state}
+  end
+
+  def handle_call({:sync_with_peer, peer_id}, _from, state) do
+    case Map.get(state.peers, peer_id) do
+      nil -> {:reply, {:error, :peer_not_found}, state}
+      _ ->
+        message = Protocol.encode(%{
+          type: :digest,
+          sender: self(),
+          tx_hashes: MapSet.to_list(state.tx_hashes)
+        })
+        case message do
+          {:ok, binary} ->
+            GossipNode.PeerConnectionManager.send_message(peer_id, binary)
+            {:reply, :ok, state}
+          {:error, reason} -> {:reply, {:error, reason}, state}
+        end
     end
   end
 end
