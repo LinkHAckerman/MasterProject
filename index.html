@@ -181,78 +181,24 @@
             </div>
         </div>
 
-        <!-- Right Column: Quick Actions & Recent Activity -->
+        <!-- Right Column: Additional Widgets -->
         <div class="col-4">
             <div class="card">
-                <div class="card-header">
-                    <h2>⚡ Quick Actions</h2>
-                </div>
-                <ul class="action-list">
-                    <li><button class="outline-btn" id="deposit-btn">Deposit Funds</button></li>
-                    <li><button class="outline-btn" id="withdraw-btn">Withdraw Funds</button></li>
-                    <li><button class="outline-btn" id="stake-btn">Stake OPUS</button></li>
-                    <li><button class="outline-btn" id="governance-btn">Governance Vote</button></li>
-                </ul>
-            </div>
-            <div class="card margin-top">
-                <div class="card-header">
-                    <h2>🕒 Recent Activity</h2>
-                </div>
-                <div class="activity-feed" id="activity-feed">
-                    <p class="placeholder">Loading recent transactions…</p>
+                <div class="card-header"><h2>Portfolio Overview</h2></div>
+                <div class="card-body">
+                    <p>Coming soon: detailed asset breakdown, NFT gallery, recent activity.</p>
                 </div>
             </div>
         </div>
     </main>
 
-    <!-- Footer -->
     <footer>
         <div class="footer-content">
-            <span>© 2026 Magnum Opus. All rights reserved.</span>
-            <a href="https://github.com/magnum-opus" target="_blank" rel="noopener">GitHub</a>
-            <a href="/privacy.html" target="_blank">Privacy Policy</a>
+            <span>&copy; 2026 Magnum Opus. All rights reserved.</span>
+            <a href="README.md" target="_blank">Documentation</a>
         </div>
     </footer>
 
-    <!-- Core Scripts -->
     <script src="app.js"></script>
-    <script>
-        // Theme toggle logic
-        const themeToggle = document.getElementById('theme-toggle');
-        const root = document.documentElement;
-        const currentTheme = localStorage.getItem('theme') || 'dark';
-        if (currentTheme === 'light') {
-            root.classList.remove('dark');
-            root.classList.add('light');
-        } else {
-            root.classList.remove('light');
-            root.classList.add('dark');
-        }
-        themeToggle.addEventListener('click', () => {
-            if (root.classList.contains('dark')) {
-                root.classList.replace('dark', 'light');
-                localStorage.setItem('theme', 'light');
-            } else {
-                root.classList.replace('light', 'dark');
-                localStorage.setItem('theme', 'dark');
-            }
-        });
-
-        // Simple wallet connect placeholder
-        const connectBtn = document.getElementById('connect-wallet-btn');
-        const walletText = document.getElementById('wallet-btn-text');
-        connectBtn.addEventListener('click', () => {
-            if (connectBtn.dataset.connected === 'true') {
-                // Disconnect
-                connectBtn.dataset.connected = 'false';
-                walletText.textContent = 'Connect Wallet';
-                // In a real implementation you would also clear state
-            } else {
-                // Mock connect – in production replace with Web3 provider flow
-                connectBtn.dataset.connected = 'true';
-                walletText.textContent = '0x71a4…f89e';
-            }
-        });
-    </script>
 </body>
 </html>
