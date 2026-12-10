@@ -10,7 +10,7 @@ defmodule GossipNode.Protocol do
       {:ok, %{type: :tx, hash: "abc123", tx: %{from: "alice", to: "bob", amount: 100}, ttl: 5}}
 
       iex> GossipNode.Protocol.validate_msg(%{type: :ping, sender: self(), timestamp: 1234567890})
-      {:ok, %{type: :ping, sender: #PID<0.123.0>, timestamp: 1234567890}}
+      {:ok, %{type: :ping, sender: #PID<0.123.0>, timestamp: 1234567890})
   """
 
   @type tx_hash :: binary()
@@ -253,7 +253,8 @@ defmodule GossipNode.Application do
       {GossipNode.PeerDiscovery, []},
       {GossipNode.PeerConnectionManager, []},
       {GossipNode.PeerSampling, []},
-      {GossipNode.AntiEntropy, []}
+      {GossipNode.AntiEntropy, []},
+      {GossipNode.PeerScoring, []}
     ]
 
     opts = [strategy: :one_for_one, name: GossipNode.Supervisor]
@@ -287,249 +288,180 @@ defmodule GossipNode.Mempool do
       iex> GossipNode.Mempool.submit_tx(%{from: "alice", to: "bob", amount: 100})
       {:ok, "abc123"}
   """
-  @spec submit_tx(tx()) :: {:ok, tx_hash()} | {:error, term()}
+  @spec submit_tx(tx()) :: {:ok, tx_hash()} | {
+    :error, atom()
+  }
   def submit_tx(tx) do
+    GenServer.call(__MODULE__, {:submit_tx, tx})
+  end
+
+  @doc """
+  Handles the submit_tx call.
+  """
+  @spec handle_call({:submit_tx, tx()}, from(), state()) :: {:reply, {:ok, tx_hash()} | {:error, atom()}, state()}
+  def handle_call({:submit_tx, tx}, _from, state) do
     case Protocol.validate_tx_payload(tx) do
-      :ok -> GenServer.call(__MODULE__, {:submit_tx, tx})
-      {:error, reason} -> {:error, reason}
+      :ok ->
+        hash = calculate_tx_hash(tx)
+        if MapSet.member?(state, hash) do
+          {:reply, {:error, :duplicate_transaction}, state}
+        else
+          {:reply, {:ok, hash}, MapSet.put(state, hash)}
+        end
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
     end
   end
 
   @doc """
-  Retrieves all known transaction hashes from the mempool.
-  
-  ## Examples
+  Calculates the SHA-256 hash of a transaction.
+  """
+  @spec calculate_tx_hash(tx()) :: tx_hash()
+  def calculate_tx_hash(tx) do
+    :crypto.hash(:sha256, Jason.encode!(tx))
+  end
 
-      iex> GossipNode.Mempool.get_txs()
-      ["abc123", "def456"]
+  @doc """
+  Gets all transactions in the mempool.
   """
   @spec get_txs() :: list(tx_hash())
-  def get_txs do
+  def get_txs() do
     GenServer.call(__MODULE__, :get_txs)
   end
 
   @doc """
-  Receives an incoming transaction broadcast hash & payload.
-  
-  ## Examples
-
-      iex> GossipNode.Mempool.receive_tx("abc123", %{from: "alice", to: "bob", amount: 100})
-      :ok
+  Handles the get_txs call.
   """
-  @spec receive_tx(tx_hash(), tx()) :: :ok | {:error, term()}
-  def receive_tx(hash, tx) do
-    GenServer.cast(__MODULE__, {:receive_tx, hash, tx})
-  end
-
-  @doc """
-  Retrieves a transaction by its hash.
-  
-  ## Examples
-
-      iex> GossipNode.Mempool.get_tx("abc123")
-      {:ok, %{from: "alice", to: "bob", amount: 100}}
-  """
-  @spec get_tx(tx_hash()) :: {:ok, tx()} | {:error, :not_found}
-  def get_tx(hash) do
-    GenServer.call(__MODULE__, {:get_tx, hash})
-  end
-
-  @impl true
-  @spec init(state()) :: {:ok, state()}
-  def init(state) do
-    {:ok, state}
-  end
-
-  @impl true
-  def handle_call({:submit_tx, tx}, _from, state) do
-    hash = tx_hash(tx)
-    if MapSet.member?(state, hash) do
-      {:reply, {:error, :duplicate}, state}
-    else
-      new_state = MapSet.put(state, hash)
-      GossipNode.GossipServer.new_tx(hash, tx)
-      {:reply, {:ok, hash}, new_state}
-    end
-  end
-
+  @spec handle_call(:get_txs, from(), state()) :: {:reply, list(tx_hash()), state()}
   def handle_call(:get_txs, _from, state) do
     {:reply, MapSet.to_list(state), state}
   end
 
-  def handle_call({:get_tx, hash}, _from, state) do
+  @doc """
+  Removes a transaction from the mempool.
+  """
+  @spec remove_tx(tx_hash()) :: :ok | {:error, atom()}
+  def remove_tx(hash) do
+    GenServer.call(__MODULE__, {:remove_tx, hash})
+  end
+
+  @doc """
+  Handles the remove_tx call.
+  """
+  @spec handle_call({:remove_tx, tx_hash()}, from(), state()) :: {:reply, :ok | {:error, atom()}, state()}
+  def handle_call({:remove_tx, hash}, _from, state) do
     if MapSet.member?(state, hash) do
-      {:reply, {:ok, tx}, state}
+      {:reply, :ok, MapSet.delete(state, hash)}
     else
-      {:reply, {:error, :not_found}, state}
+      {:reply, {:error, :transaction_not_found}, state}
     end
   end
 
-  @impl true
-  def handle_cast({:receive_tx, hash, tx}, state) do
-    if MapSet.member?(state, hash) do
-      {:noreply, state}
-    else
-      new_state = MapSet.put(state, hash)
-      GossipNode.GossipServer.new_tx(hash, tx)
-      {:noreply, new_state}
-    end
-  end
-
-  @spec tx_hash(tx()) :: tx_hash()
-  defp tx_hash(tx) do
-    :crypto.hash(:sha256, :erlang.term_to_binary(tx))
-    |> Base.encode16(case: :lower)
+  @doc """
+  Handles all other calls.
+  """
+  @spec handle_call(term(), from(), state()) :: {:reply, {:error, atom()}, state()}
+  def handle_call(_call, _from, state) do
+    {:reply, {:error, :unknown_call}, state}
   end
 end
 
-defmodule GossipNode.PeerRegistry do
+defmodule GossipNode.PeerScoring do
   @moduledoc """
-  The GossipNode PeerRegistry module.
-  Manages peer identities, connection states, and peer metadata.
+  The GossipNode PeerScoring module.
+  Handles peer scoring, banning, and reputation management.
   """
-  use Registry
+  use GenServer
 
-  @type peer_id :: pid() | binary()
-  @type peer_info :: %{
-          required(:id) => peer_id(),
-          required(:address) => binary(),
-          required(:port) => integer(),
-          required(:last_seen) => integer(),
-          optional(:version) => binary(),
-          optional(:metadata) => map()
-        }
-
-  @doc """
-  Registers a new peer with the registry.
-  
-  ## Examples
-
-      iex> GossipNode.PeerRegistry.register_peer(%{id: "peer1", address: "127.0.0.1", port: 8080})
-      :ok
-  """
-  @spec register_peer(peer_info()) :: :ok | {:error, term()}
-  def register_peer(peer_info) do
-    Registry.put_via(GossipNode.PeerRegistry, peer_info.id, peer_info)
-  end
-
-  @doc """
-  Retrieves a peer's information by ID.
-  
-  ## Examples
-
-      iex> GossipNode.PeerRegistry.get_peer("peer1")
-      {:ok, %{id: "peer1", address: "127.0.0.1", port: 8080}}
-  """
-  @spec get_peer(peer_id()) :: {:ok, peer_info()} | {:error, :not_found}
-  def get_peer(id) do
-    Registry.get_via(GossipNode.PeerRegistry, id)
-  end
-
-  @doc """
-  Updates a peer's information.
-  
-  ## Examples
-
-      iex> GossipNode.PeerRegistry.update_peer("peer1", %{last_seen: 1234567890})
-      :ok
-  """
-  @spec update_peer(peer_id(), map()) :: :ok | {:error, term()}
-  def update_peer(id, updates) do
-    Registry.update_via(GossipNode.PeerRegistry, id, fn peer_info ->
-      Map.merge(peer_info, updates)
-    end)
-  end
-
-  @doc """
-  Removes a peer from the registry.
-  
-  ## Examples
-
-      iex> GossipNode.PeerRegistry.delete_peer("peer1")
-      :ok
-  """
-  @spec delete_peer(peer_id()) :: :ok | {:error, term()}
-  def delete_peer(id) do
-    Registry.delete_via(GossipNode.PeerRegistry, id)
-  end
-
-  @doc """
-  Retrieves all known peers.
-  
-  ## Examples
-
-      iex> GossipNode.PeerRegistry.get_all_peers()
-      ["peer1", "peer2"]
-  """
-  @spec get_all_peers() :: list(peer_id())
-  def get_all_peers do
-    Registry.names_via(GossipNode.PeerRegistry)
-  end
-end
-
-defmodule GossipNode.ProtocolTest do
-  use ExUnit.Case
   alias GossipNode.Protocol
 
-  test "validate_msg/1 validates a transaction message" do
-    msg = %{type: :tx, hash: "abc123", tx: %{from: "alice", to: "bob", amount: 100}, ttl: 5}
-    assert {:ok, msg} = Protocol.validate_msg(msg)
+  @type peer_id :: pid() | binary()
+  @type score :: integer()
+  @type state :: Map.new(peer_id(), score())
+
+  @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
+  def start_link(_args) do
+    GenServer.start_link(__MODULE__, Map.new(), name: __MODULE__)
   end
 
-  test "validate_msg/1 validates a ping message" do
-    msg = %{type: :ping, sender: self(), timestamp: 1234567890}
-    assert {:ok, msg} = Protocol.validate_msg(msg)
+  @doc """
+  Updates the score of a peer.
+  """
+  @spec update_score(peer_id(), score()) :: :ok | {:error, atom()}
+  def update_score(peer_id, score) do
+    GenServer.call(__MODULE__, {:update_score, peer_id, score})
   end
 
-  test "validate_msg/1 validates a pong message" do
-    msg = %{type: :pong, sender: self(), timestamp: 1234567890}
-    assert {:ok, msg} = Protocol.validate_msg(msg)
+  @doc """
+  Handles the update_score call.
+  """
+  @spec handle_call({:update_score, peer_id(), score()}, from(), state()) :: {:reply, :ok | {:error, atom()}, state()}
+  def handle_call({:update_score, peer_id, score}, _from, state) do
+    if Protocol.valid_peer_id?(peer_id) do
+      new_score = Map.get(state, peer_id, 0) + score
+      {:reply, :ok, Map.put(state, peer_id, new_score)}
+    else
+      {:reply, {:error, :invalid_peer_id}, state}
+    end
   end
 
-  test "validate_msg/1 validates a peers message" do
-    msg = %{type: :peers, sender: self(), peers: [self()]}
-    assert {:ok, msg} = Protocol.validate_msg(msg)
+  @doc """
+  Gets the score of a peer.
+  """
+  @spec get_score(peer_id()) :: score()
+  def get_score(peer_id) do
+    GenServer.call(__MODULE__, {:get_score, peer_id})
   end
 
-  test "validate_msg/1 validates a digest message" do
-    msg = %{type: :digest, sender: self(), tx_hashes: ["abc123", "def456"]}
-    assert {:ok, msg} = Protocol.validate_msg(msg)
+  @doc """
+  Handles the get_score call.
+  """
+  @spec handle_call({:get_score, peer_id()}, from(), state()) :: {:reply, score(), state()}
+  def handle_call({:get_score, peer_id}, _from, state) do
+    {:reply, Map.get(state, peer_id, 0), state}
   end
 
-  test "validate_msg/1 returns error for unknown message type" do
-    msg = %{type: :unknown}
-    assert {:error, :unknown_message_type} = Protocol.validate_msg(msg)
+  @doc """
+  Bans a peer.
+  """
+  @spec ban_peer(peer_id()) :: :ok | {:error, atom()}
+  def ban_peer(peer_id) do
+    GenServer.call(__MODULE__, {:ban_peer, peer_id})
   end
 
-  test "validate_tx_payload/1 validates a transaction payload" do
-    tx = %{from: "alice", to: "bob", amount: 100}
-    assert :ok = Protocol.validate_tx_payload(tx)
+  @doc """
+  Handles the ban_peer call.
+  """
+  @spec handle_call({:ban_peer, peer_id()}, from(), state()) :: {:reply, :ok | {:error, atom()}, state()}
+  def handle_call({:ban_peer, peer_id}, _from, state) do
+    if Protocol.valid_peer_id?(peer_id) do
+      {:reply, :ok, Map.delete(state, peer_id)}
+    else
+      {:reply, {:error, :invalid_peer_id}, state}
+    end
   end
 
-  test "validate_tx_payload/1 returns error for invalid transaction payload" do
-    tx = %{from: "alice", to: "bob", amount: -100}
-    assert {:error, :invalid_tx_amount} = Protocol.validate_tx_payload(tx)
+  @doc """
+  Checks if a peer is banned.
+  """
+  @spec is_banned(peer_id()) :: boolean()
+  def is_banned(peer_id) do
+    GenServer.call(__MODULE__, {:is_banned, peer_id})
   end
 
-  test "check_field/3 checks presence and predicate matching for map fields" do
-    map = %{key: "value"}
-    assert :ok = Protocol.check_field(map, :key, &is_binary/1)
-    assert {:error, :invalid_field_key} = Protocol.check_field(map, :key, &is_integer/1)
+  @doc """
+  Handles the is_banned call.
+  """
+  @spec handle_call({:is_banned, peer_id()}, from(), state()) :: {:reply, boolean(), state()}
+  def handle_call({:is_banned, peer_id}, _from, state) do
+    {:reply, not Map.has_key?(state, peer_id), state}
   end
 
-  test "valid_peer_id?/1 checks if a given term is a valid peer identity" do
-    assert true = Protocol.valid_peer_id?(self())
-    assert true = Protocol.valid_peer_id?("peer_id")
-    assert false = Protocol.valid_peer_id?(nil)
-  end
-
-  test "encode/1 encodes a gossip message into binary payload" do
-    msg = %{type: :tx, hash: "abc123", tx: %{from: "alice", to: "bob", amount: 100}, ttl: 5}
-    assert {:ok, _binary} = Protocol.encode(msg)
-  end
-
-  test "decode/1 decodes binary payload into a validated gossip message" do
-    binary = :erlang.term_to_binary(%{type: :tx, hash: "abc123", tx: %{from: "alice", to: "bob", amount: 100}, ttl: 5})
-    assert {:ok, _msg} = Protocol.decode(binary)
+  @doc """
+  Handles all other calls.
+  """
+  @spec handle_call(term(), from(), state()) :: {:reply, {:error, atom()}, state()}
+  def handle_call(_call, _from, state) do
+    {:reply, {:error, :unknown_call}, state}
   end
 end

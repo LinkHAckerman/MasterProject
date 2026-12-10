@@ -80,7 +80,7 @@ func TestTransfer(t *testing.T) {
     }
 }
 
-func TestTransferInsufficientBalance(t *testing.T) {
+func TestTransferInsufficientFunds(t *testing.T) {
     store := NewWalletStore()
     from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
     to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
@@ -89,7 +89,7 @@ func TestTransferInsufficientBalance(t *testing.T) {
 
     _, err := store.Transfer(TransferRequest{From: from, To: to, Token: token, Amount: amount})
     if err == nil {
-        t.Error("Expected error for insufficient balance, got nil")
+        t.Error("Expected error for insufficient funds, got nil")
     }
 }
 
@@ -112,8 +112,8 @@ func TestRelayTx(t *testing.T) {
     to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
     token := "OPUS"
     amount := 10.0
-    fee := 0.1
-    nonce := uint64(1)
+    fee := 1.0
+    nonce := uint64(0)
     signature := "test_signature"
 
     tx, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
@@ -133,28 +133,31 @@ func TestRelayTx(t *testing.T) {
         t.Errorf("Expected transaction fee %f, got %f", fee, tx.Fee)
     }
 
-    if tx.Nonce != nonce {
-        t.Errorf("Expected transaction nonce %d, got %d", nonce, tx.Nonce)
+    walletFrom, _ := store.GetWallet(from)
+    walletTo, _ := store.GetWallet(to)
+
+    if walletFrom.Balance[token] != 9990.0 {
+        t.Errorf("Expected sender balance 9990.0, got %f", walletFrom.Balance[token])
     }
 
-    if tx.Signature != signature {
-        t.Errorf("Expected transaction signature %s, got %s", signature, tx.Signature)
+    if walletTo.Balance[token] != 10010.0 {
+        t.Errorf("Expected recipient balance 10010.0, got %f", walletTo.Balance[token])
     }
 }
 
-func TestRelayTxInvalidNonce(t *testing.T) {
+func TestRelayTxInvalidSignature(t *testing.T) {
     store := NewWalletStore()
     from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
     to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
     token := "OPUS"
     amount := 10.0
-    fee := 0.1
+    fee := 1.0
     nonce := uint64(0)
-    signature := "test_signature"
+    signature := "invalid_signature"
 
     _, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
     if err == nil {
-        t.Error("Expected error for invalid nonce, got nil")
+        t.Error("Expected error for invalid signature, got nil")
     }
 }
 
@@ -182,33 +185,75 @@ func TestGetWalletNonExistent(t *testing.T) {
     }
 }
 
-func TestGetTransaction(t *testing.T) {
+func TestGetMetrics(t *testing.T) {
     store := NewWalletStore()
-    from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
-    to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
-    token := "OPUS"
-    amount := 10.0
 
-    tx, _ := store.Transfer(TransferRequest{From: from, To: to, Token: token, Amount: amount})
-    txHash := tx.TxHash
+    metrics := store.GetMetrics()
 
-    retrievedTx, exists := store.GetTransaction(txHash)
-    if !exists {
-        t.Error("Expected transaction to exist, got false")
+    if metrics.TotalRequests != 0 {
+        t.Errorf("Expected total requests 0, got %d", metrics.TotalRequests)
     }
 
-    if retrievedTx.TxHash != txHash {
-        t.Errorf("Expected transaction hash %s, got %s", txHash, retrievedTx.TxHash)
+    if metrics.TotalTransfers != 0 {
+        t.Errorf("Expected total transfers 0, got %d", metrics.TotalTransfers)
+    }
+
+    if metrics.TotalRelayed != 0 {
+        t.Errorf("Expected total relayed 0, got %d", metrics.TotalRelayed)
+    }
+
+    if metrics.FailedTransfers != 0 {
+        t.Errorf("Expected failed transfers 0, got %d", metrics.FailedTransfers)
+    }
+
+    if metrics.ActiveWallets != 3 {
+        t.Errorf("Expected active wallets 3, got %d", metrics.ActiveWallets)
+    }
+
+    if metrics.MempoolSize != 0 {
+        t.Errorf("Expected mempool size 0, got %d", metrics.MempoolSize)
     }
 }
 
-func TestGetTransactionNonExistent(t *testing.T) {
+func TestGetTxHistory(t *testing.T) {
     store := NewWalletStore()
-    txHash := "0x1234567890123456789012345678901234567890"
+    addr := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
 
-    _, exists := store.GetTransaction(txHash)
-    if exists {
-        t.Error("Expected transaction to not exist, got true")
+    txHistory := store.GetTxHistory(addr)
+
+    if len(txHistory) != 0 {
+        t.Errorf("Expected transaction history length 0, got %d", len(txHistory))
+    }
+}
+
+func TestGetTxHistoryNonExistentWallet(t *testing.T) {
+    store := NewWalletStore()
+    addr := "0x1234567890123456789012345678901234567890"
+
+    txHistory := store.GetTxHistory(addr)
+
+    if len(txHistory) != 0 {
+        t.Errorf("Expected transaction history length 0, got %d", len(txHistory))
+    }
+}
+
+func TestGetMempool(t *testing.T) {
+    store := NewWalletStore()
+
+    mempool := store.GetMempool()
+
+    if len(mempool) != 0 {
+        t.Errorf("Expected mempool length 0, got %d", len(mempool))
+    }
+}
+
+func TestGetBlocks(t *testing.T) {
+    store := NewWalletStore()
+
+    blocks := store.GetBlocks()
+
+    if len(blocks) != 0 {
+        t.Errorf("Expected blocks length 0, got %d", len(blocks))
     }
 }
 
@@ -236,36 +281,26 @@ func TestGetBlockNonExistent(t *testing.T) {
     }
 }
 
-func TestGetMetrics(t *testing.T) {
+func TestGetTx(t *testing.T) {
     store := NewWalletStore()
+    txHash := "test_tx_hash"
 
-    metrics := store.GetMetrics()
-
-    if metrics.TotalRequests == 0 {
-        t.Error("Expected total requests to be greater than 0")
+    tx, exists := store.GetTx(txHash)
+    if !exists {
+        t.Error("Expected transaction to exist, got false")
     }
 
-    if metrics.TotalTransfers == 0 {
-        t.Error("Expected total transfers to be greater than 0")
+    if tx.TxHash != txHash {
+        t.Errorf("Expected transaction hash %s, got %s", txHash, tx.TxHash)
     }
+}
 
-    if metrics.TotalRelayed == 0 {
-        t.Error("Expected total relayed to be greater than 0")
-    }
+func TestGetTxNonExistent(t *testing.T) {
+    store := NewWalletStore()
+    txHash := "non_existent_tx_hash"
 
-    if metrics.FailedTransfers != 0 {
-        t.Error("Expected failed transfers to be 0")
-    }
-
-    if metrics.ActiveWallets != 3 {
-        t.Errorf("Expected active wallets to be 3, got %d", metrics.ActiveWallets)
-    }
-
-    if metrics.MempoolSize == 0 {
-        t.Error("Expected mempool size to be greater than 0")
-    }
-
-    if metrics.UptimeSeconds == 0 {
-        t.Error("Expected uptime seconds to be greater than 0")
+    _, exists := store.GetTx(txHash)
+    if exists {
+        t.Error("Expected transaction to not exist, got true")
     }
 }

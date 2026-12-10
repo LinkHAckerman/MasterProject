@@ -204,42 +204,47 @@ Unit tests and structural validation scripts are available for key backend compo
 
 ## Automation & AI Agent Pipeline
 
-Magnum Opus features a modular multi-provider AI agent setup designed to maintain, enhance, and extend repository files on an ongoing schedule:
+Magnum Opus uses a multi-provider AI agent pipeline to automate code updates and improvements. The pipeline includes:
 
-- **Core Script (`ai_agent.py`):** Drives code generation and enhancements using standard OpenAI API clients.
-- **Provider Support (`ai_agent_*.py`):** Specialized entry points for Cloudflare Workers AI, GitHub Models, Groq, Mistral, and OpenRouter.
-- **Shared Utilities (`agent_common.py`):** Handles file snapshotting, prompt construction, JSON response parsing, git operations, and code validation calls.
-- **GitHub Actions Workflow (`.github/workflows/daily_agent.yml`):** Runs the AI agent pipeline automated daily to inspect code, improve implementations, run `validate_files.py`, and submit validated updates.
+- **Primary OpenAI Agent (`ai_agent.py`)**
+- **Cloudflare Workers AI Provider (`ai_agent_cloudflare.py`)**
+- **GitHub Models Provider (`ai_agent_github_models.py`)**
+- **Groq Provider (`ai_agent_groq.py`)**
+- **Mistral AI Provider (`ai_agent_mistral.py`)**
+- **OpenRouter Provider (`ai_agent_openrouter.py`)**
+
+The agents work collaboratively to analyze code, suggest improvements, and apply changes. The `agent_common.py` library provides shared utilities for the agent pipeline.
 
 ---
 
 ## Project Documents
 
-For governance, legal terms, security policies, and contribution standards, please review the following documents:
-
-- [LICENSE](LICENSE) - MIT License terms
-- [CONTRIBUTING.md](CONTRIBUTING.md) - Guidelines for contributing to Magnum Opus
-- [CLA.md](CLA.md) - Contributor License Agreement
-- [SECURITY.md](SECURITY.md) - Vulnerability reporting and security notices
-- [TERMS.md](TERMS.md) - Disclaimer of warranty and terms of use
-- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) - Community standards and pledge
+- [License](LICENSE)
+- [Contributing Guidelines](CONTRIBUTING.md)
+- [Contributor License Agreement](CLA.md)
+- [Security Policy](SECURITY.md)
+- [Terms of Service](TERMS.md)
+- [Code of Conduct](CODE_OF_CONDUCT.md)
 
 ---
 
 ## Known Limitations & Roadmap
 
-### Current Limitations
-- **Independent Execution:** Backend and engine files (`CryptoEngine.cpp`, `TransactionProcessor.cs`, `server.go`, `GossipNode.ex`) operate as standalone components and standalone test harnesses rather than a single coupled binary deployment.
-- **Mock Interfaces:** External web APIs and cross-chain state bridges use mock rates and simulated RPC endpoints.
+### Known Limitations
 
-### Planned Roadmap (Future Enhancements)
-- Real-time gRPC bindings between `server.go` and `CryptoEngine.cpp` native binaries.
-- Expanded Anchor test suites for `OnChainProgram.rs` on localnet clusters.
-- Comprehensive Hardhat/Foundry deployment scripts for `SmartContract.sol` across EVM testnets.
-- Docker orchestration setup for localized end-to-end multi-service testing.
+- **Security:** The project has not undergone formal security audits. Use at your own risk.
+- **Performance:** Some components are optimized for demonstration purposes rather than production performance.
+- **Features:** Additional features and integrations are planned but not yet implemented.
+
+### Roadmap
+
+- **Additional Smart Contracts:** Expand the Solidity suite with more DeFi and NFT functionalities.
+- **Performance Optimization:** Further optimize the C++ and Rust components for production use.
+- **Security Audits:** Conduct formal security audits for critical components.
+- **More AI Providers:** Integrate additional AI providers into the agent pipeline.
 
 ---
 
 ## License
 
-Distributed under the **MIT License**. See [`LICENSE`](LICENSE) for full details.
+This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
