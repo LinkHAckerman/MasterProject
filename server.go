@@ -284,28 +284,30 @@ func (s *WalletStore) Transfer(req TransferRequest) (*RelayedTx, error) {
     }
     if sender.Balance[token] < req.Amount {
         atomic.AddUint64(&s.metrics.FailedTransfers, 1)
-        return nil, fmt.Errorf("insufficient balance for token %s", token)
+        return nil, fmt.Errorf("insufficient balance for transfer")
     }
 
-    // Ensure recipient exists
     recipient, ok := s.wallets[to]
     if !ok {
-        recipient = &Wallet{Address: to, Balance: map[string]float64{}, Nonce: 0, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+        recipient = &Wallet{
+            Address:   to,
+            Balance:   make(map[string]float64),
+            Nonce:     0,
+            CreatedAt: time.Now(),
+            UpdatedAt: time.Now(),
+        }
         s.wallets[to] = recipient
         s.txHistory[to] = make([]*RelayedTx, 0)
         s.metrics.ActiveWallets = uint64(len(s.wallets))
     }
 
-    // Perform balance updates
     sender.Balance[token] -= req.Amount
     recipient.Balance[token] += req.Amount
-    sender.Nonce++
     sender.UpdatedAt = time.Now()
     recipient.UpdatedAt = time.Now()
 
-    // Create transaction record
     tx := &RelayedTx{
-        TxHash:    computeHash(fmt.Sprintf("%s:%s:%s:%f:%d", from, to, token, req.Amount, sender.Nonce)),
+        TxHash:    computeHash(fmt.Sprintf("%s%s%s%f%d", from, to, token, req.Amount, time.Now().UnixNano())),
         From:      from,
         To:        to,
         Token:     token,
@@ -314,31 +316,34 @@ func (s *WalletStore) Transfer(req TransferRequest) (*RelayedTx, error) {
         Status:    StatusPending,
         Timestamp: time.Now(),
     }
-    s.allTxs[tx.TxHash] = tx
+
     s.txHistory[from] = append(s.txHistory[from], tx)
     s.txHistory[to] = append(s.txHistory[to], tx)
+    s.allTxs[tx.TxHash] = tx
     s.addToMempool(tx)
+
     atomic.AddUint64(&s.metrics.TotalTransfers, 1)
-    atomic.AddUint64(&s.metrics.TotalRequests, 1)
+    sender.Nonce++
+
     return tx, nil
 }
 
-func (s *WalletStore) Relay(req RelayTxRequest) (*RelayedTx, error) {
+func (s *WalletStore) RelayTx(req RelayTxRequest) (*RelayedTx, error) {
     from := strings.ToLower(req.From)
     to := strings.ToLower(req.To)
     token := strings.ToUpper(req.Token)
 
     if !isValidAddress(from) || !isValidAddress(to) {
         atomic.AddUint64(&s.metrics.FailedTransfers, 1)
-        return nil, fmt.Errorf("invalid address in relay request")
+        return nil, fmt.Errorf("invalid sender or recipient address")
     }
     if !isSupportedToken(token) {
         atomic.AddUint64(&s.metrics.FailedTransfers, 1)
-        return nil, fmt.Errorf("unsupported token %s", token)
+        return nil, fmt.Errorf("unsupported token symbol: %s", token)
     }
     if req.Amount <= 0 {
         atomic.AddUint64(&s.metrics.FailedTransfers, 1)
-        return nil, fmt.Errorf("amount must be positive")
+        return nil, fmt.Errorf("transfer amount must be positive")
     }
 
     s.mu.Lock()
@@ -347,32 +352,38 @@ func (s *WalletStore) Relay(req RelayTxRequest) (*RelayedTx, error) {
     sender, ok := s.wallets[from]
     if !ok {
         atomic.AddUint64(&s.metrics.FailedTransfers, 1)
-        return nil, fmt.Errorf("sender wallet not found")
+        return nil, fmt.Errorf("sender wallet does not exist")
     }
-    total := req.Amount + req.Fee
-    if sender.Balance[token] < total {
+    if sender.Balance[token] < req.Amount + req.Fee {
         atomic.AddUint64(&s.metrics.FailedTransfers, 1)
-        return nil, fmt.Errorf("insufficient balance for amount+fee")
+        return nil, fmt.Errorf("insufficient balance for transfer and fee")
+    }
+    if sender.Nonce != req.Nonce {
+        atomic.AddUint64(&s.metrics.FailedTransfers, 1)
+        return nil, fmt.Errorf("invalid nonce: expected %d, got %d", sender.Nonce, req.Nonce)
     }
 
-    // Deduct amount+fee from sender
-    sender.Balance[token] -= total
-    sender.Nonce++
-    sender.UpdatedAt = time.Now()
-
-    // Credit recipient (fee stays with system)
     recipient, ok := s.wallets[to]
     if !ok {
-        recipient = &Wallet{Address: to, Balance: map[string]float64{}, Nonce: 0, CreatedAt: time.Now(), UpdatedAt: time.Now()}
+        recipient = &Wallet{
+            Address:   to,
+            Balance:   make(map[string]float64),
+            Nonce:     0,
+            CreatedAt: time.Now(),
+            UpdatedAt: time.Now(),
+        }
         s.wallets[to] = recipient
         s.txHistory[to] = make([]*RelayedTx, 0)
         s.metrics.ActiveWallets = uint64(len(s.wallets))
     }
+
+    sender.Balance[token] -= req.Amount + req.Fee
     recipient.Balance[token] += req.Amount
+    sender.UpdatedAt = time.Now()
     recipient.UpdatedAt = time.Now()
 
     tx := &RelayedTx{
-        TxHash:    computeHash(fmt.Sprintf("relay:%s:%s:%s:%f:%d", from, to, token, req.Amount, sender.Nonce)),
+        TxHash:    computeHash(fmt.Sprintf("%s%s%s%f%f%d%s", from, to, token, req.Amount, req.Fee, req.Nonce, req.Signature)),
         From:      from,
         To:        to,
         Token:     token,
@@ -380,73 +391,88 @@ func (s *WalletStore) Relay(req RelayTxRequest) (*RelayedTx, error) {
         Fee:       req.Fee,
         Nonce:     req.Nonce,
         Signature: req.Signature,
-        Status:    StatusPending,
+        Status:    StatusRelayed,
         Timestamp: time.Now(),
     }
-    s.allTxs[tx.TxHash] = tx
+
     s.txHistory[from] = append(s.txHistory[from], tx)
     s.txHistory[to] = append(s.txHistory[to], tx)
+    s.allTxs[tx.TxHash] = tx
     s.addToMempool(tx)
+
     atomic.AddUint64(&s.metrics.TotalRelayed, 1)
-    atomic.AddUint64(&s.metrics.TotalRequests, 1)
+    sender.Nonce++
+
     return tx, nil
 }
-
-// ------------------------------------------------------------
-// Background Workers
-// ------------------------------------------------------------
 
 func (s *WalletStore) processMempool() {
     ticker := time.NewTicker(5 * time.Second)
     defer ticker.Stop()
+
     for range ticker.C {
         s.mu.Lock()
         if len(s.mempool) == 0 {
             s.mu.Unlock()
             continue
         }
-        // Simulate block creation
-        blockTxs := s.mempool
-        s.mempool = make([]*RelayedTx, 0)
-        s.metrics.MempoolSize = 0
-        blockNumber := s.currentBlock + 1
-        s.currentBlock = blockNumber
-        blockHash := computeHash(fmt.Sprintf("block-%d-%d", blockNumber, time.Now().UnixNano()))
-        block := &BlockInfo{BlockNumber: blockNumber, BlockHash: blockHash, TxCount: len(blockTxs), Timestamp: time.Now(), Txs: blockTxs}
+
+        // Process up to 10 transactions per block
+        txCount := len(s.mempool)
+        if txCount > 10 {
+            txCount = 10
+        }
+
+        blockTxs := s.mempool[:txCount]
+        s.mempool = s.mempool[txCount:]
+        s.metrics.MempoolSize = uint64(len(s.mempool))
+        s.mu.Unlock()
+
+        block := &BlockInfo{
+            BlockNumber: s.currentBlock,
+            BlockHash:   computeHash(fmt.Sprintf("%d%d", s.currentBlock, time.Now().UnixNano())),
+            TxCount:     len(blockTxs),
+            Timestamp:   time.Now(),
+            Txs:         blockTxs,
+        }
+
+        s.mu.Lock()
         s.blocks = append(s.blocks, block)
-        // Update transaction statuses
+        s.currentBlock++
+        s.mu.Unlock()
+
         for _, tx := range blockTxs {
             tx.Status = StatusConfirmed
-            tx.BlockNum = blockNumber
+            tx.BlockNum = block.BlockNumber
+            s.broadcastWS(WebSocketMessage{Type: "tx_confirmation", Payload: tx, Timestamp: time.Now()})
         }
-        s.mu.Unlock()
-        // Broadcast block info
-        s.broadcastWS(WebSocketMessage{Type: "new_block", Payload: block, Timestamp: time.Now()})
-    }
-}
 
-func (s *WalletStore) broadcastWS(msg WebSocketMessage) {
-    s.wsMu.Lock()
-    defer s.wsMu.Unlock()
-    data, err := json.Marshal(msg)
-    if err != nil {
-        log.Printf("failed to marshal ws message: %v", err)
-        return
-    }
-    for conn := range s.wsClients {
-        if err := conn.WriteMessage(websocket.TextMessage, data); err != nil {
-            log.Printf("ws write error, removing client: %v", err)
-            conn.Close()
-            delete(s.wsClients, conn)
-        }
+        s.broadcastWS(WebSocketMessage{Type: "block_mined", Payload: block, Timestamp: time.Now()})
     }
 }
 
 func (s *WalletStore) updateUptime() {
     ticker := time.NewTicker(1 * time.Second)
     defer ticker.Stop()
+
     for range ticker.C {
-        atomic.StoreUint64(&s.metrics.UptimeSeconds, uint64(time.Since(s.startTime).Seconds()))
+        s.mu.Lock()
+        s.metrics.UptimeSeconds = uint64(time.Since(s.startTime).Seconds())
+        s.mu.Unlock()
+    }
+}
+
+func (s *WalletStore) broadcastWS(msg WebSocketMessage) {
+    s.wsMu.Lock()
+    defer s.wsMu.Unlock()
+
+    for client := range s.wsClients {
+        err := client.WriteJSON(msg)
+        if err != nil {
+            log.Printf("WebSocket error: %v", err)
+            client.Close()
+            delete(s.wsClients, client)
+        }
     }
 }
 
@@ -454,139 +480,244 @@ func (s *WalletStore) updateUptime() {
 // HTTP Handlers
 // ------------------------------------------------------------
 
-func (s *WalletStore) healthHandler(w http.ResponseWriter, r *http.Request) {
-    w.WriteHeader(http.StatusOK)
-    w.Write([]byte("OK"))
-}
+func (s *WalletStore) handleCreateWallet(w http.ResponseWriter, r *http.Request) {
+    atomic.AddUint64(&s.metrics.TotalRequests, 1)
 
-func (s *WalletStore) createWalletHandler(w http.ResponseWriter, r *http.Request) {
+    if !s.limiter.Allow() {
+        http.Error(w, "Too many requests", http.StatusTooManyRequests)
+        return
+    }
+
     var req CreateWalletRequest
-    if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-        respondJSON(w, http.StatusBadRequest, APIResponse{Success: false, Error: "invalid JSON"})
+    err := json.NewDecoder(r.Body).Decode(&req)
+    if err != nil {
+        http.Error(w, err.Error(), http.StatusBadRequest)
         return
     }
-    if !isValidAddress(req.Address) {
-        respondJSON(w, http.StatusBadRequest, APIResponse{Success: false, Error: "invalid address format"})
-        return
-    }
+
     wallet, err := s.GetOrCreateWallet(req.Address)
     if err != nil {
-        respondJSON(w, http.StatusBadRequest, APIResponse{Success: false, Error: err.Error()})
+        http.Error(w, err.Error(), http.StatusBadRequest)
         return
     }
-    atomic.AddUint64(&s.metrics.TotalRequests, 1)
-    respondJSON(w, http.StatusCreated, APIResponse{Success: true, Data: wallet})
+
+    w.Header().Set("Content-Type", "application/json")
+    json.NewEncoder(w).Encode(APIResponse{Success: true, Data: wallet})
 }
 
-func (s *WalletStore) getWalletHandler(w http.ResponseWriter, r *http.Request) {
-    addr := mux.Vars(r)["address"]
-    if !isValidAddress(addr) {
-        respondJSON(w, http.StatusBadRequest, APIResponse{Success: false, Error: "invalid address"})
+func (s *WalletStore) handleGetWallet(w http.ResponseWriter, r *http.Request) {
+    atomic.AddUint64(&s.metrics.TotalRequests, 1)
+
+    if !s.limiter.Allow() {
+        http.Error(w, "Too many requests", http.StatusTooManyRequests)
         return
     }
+
+    vars := mux.Vars(r)
+    addr := vars["address"]
+
     wallet, ok := s.GetWallet(addr)
     if !ok {
-        respondJSON(w, http.StatusNotFound, APIResponse{Success: false, Error: "wallet not found"})
+        http.Error(w, "Wallet not found", http.StatusNotFound)
         return
     }
-    atomic.AddUint64(&s.metrics.TotalRequests, 1)
-    respondJSON(w, http.StatusOK, APIResponse{Success: true, Data: wallet})
+
+    w.Header().Set("Content-Type", "application/json")
+    json.NewEncoder(w).Encode(APIResponse{Success: true, Data: wallet})
 }
 
-func (s *WalletStore) transferHandler(w http.ResponseWriter, r *http.Request) {
-    var req TransferRequest
-    if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-        respondJSON(w, http.StatusBadRequest, APIResponse{Success: false, Error: "invalid JSON"})
+func (s *WalletStore) handleTransfer(w http.ResponseWriter, r *http.Request) {
+    atomic.AddUint64(&s.metrics.TotalRequests, 1)
+
+    if !s.limiter.Allow() {
+        http.Error(w, "Too many requests", http.StatusTooManyRequests)
         return
     }
+
+    var req TransferRequest
+    err := json.NewDecoder(r.Body).Decode(&req)
+    if err != nil {
+        http.Error(w, err.Error(), http.StatusBadRequest)
+        return
+    }
+
     tx, err := s.Transfer(req)
     if err != nil {
-        respondJSON(w, http.StatusBadRequest, APIResponse{Success: false, Error: err.Error()})
+        http.Error(w, err.Error(), http.StatusBadRequest)
         return
     }
-    respondJSON(w, http.StatusOK, APIResponse{Success: true, Data: tx})
+
+    w.Header().Set("Content-Type", "application/json")
+    json.NewEncoder(w).Encode(APIResponse{Success: true, Data: tx})
 }
 
-func (s *WalletStore) relayHandler(w http.ResponseWriter, r *http.Request) {
-    var req RelayTxRequest
-    if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-        respondJSON(w, http.StatusBadRequest, APIResponse{Success: false, Error: "invalid JSON"})
-        return
-    }
-    tx, err := s.Relay(req)
-    if err != nil {
-        respondJSON(w, http.StatusBadRequest, APIResponse{Success: false, Error: err.Error()})
-        return
-    }
-    respondJSON(w, http.StatusOK, APIResponse{Success: true, Data: tx})
-}
-
-func (s *WalletStore) metricsHandler(w http.ResponseWriter, r *http.Request) {
+func (s *WalletStore) handleRelayTx(w http.ResponseWriter, r *http.Request) {
     atomic.AddUint64(&s.metrics.TotalRequests, 1)
-    respondJSON(w, http.StatusOK, APIResponse{Success: true, Data: s.metrics})
+
+    if !s.limiter.Allow() {
+        http.Error(w, "Too many requests", http.StatusTooManyRequests)
+        return
+    }
+
+    var req RelayTxRequest
+    err := json.NewDecoder(r.Body).Decode(&req)
+    if err != nil {
+        http.Error(w, err.Error(), http.StatusBadRequest)
+        return
+    }
+
+    tx, err := s.RelayTx(req)
+    if err != nil {
+        http.Error(w, err.Error(), http.StatusBadRequest)
+        return
+    }
+
+    w.Header().Set("Content-Type", "application/json")
+    json.NewEncoder(w).Encode(APIResponse{Success: true, Data: tx})
 }
 
-func (s *WalletStore) wsHandler(w http.ResponseWriter, r *http.Request) {
+func (s *WalletStore) handleGetTx(w http.ResponseWriter, r *http.Request) {
+    atomic.AddUint64(&s.metrics.TotalRequests, 1)
+
+    if !s.limiter.Allow() {
+        http.Error(w, "Too many requests", http.StatusTooManyRequests)
+        return
+    }
+
+    vars := mux.Vars(r)
+    txHash := vars["txHash"]
+
+    s.mu.RLock()
+    tx, ok := s.allTxs[txHash]
+    s.mu.RUnlock()
+
+    if !ok {
+        http.Error(w, "Transaction not found", http.StatusNotFound)
+        return
+    }
+
+    w.Header().Set("Content-Type", "application/json")
+    json.NewEncoder(w).Encode(APIResponse{Success: true, Data: tx})
+}
+
+func (s *WalletStore) handleGetTxHistory(w http.ResponseWriter, r *http.Request) {
+    atomic.AddUint64(&s.metrics.TotalRequests, 1)
+
+    if !s.limiter.Allow() {
+        http.Error(w, "Too many requests", http.StatusTooManyRequests)
+        return
+    }
+
+    vars := mux.Vars(r)
+    addr := vars["address"]
+
+    s.mu.RLock()
+    txs, ok := s.txHistory[addr]
+    s.mu.RUnlock()
+
+    if !ok {
+        http.Error(w, "Wallet not found", http.StatusNotFound)
+        return
+    }
+
+    w.Header().Set("Content-Type", "application/json")
+    json.NewEncoder(w).Encode(APIResponse{Success: true, Data: txs})
+}
+
+func (s *WalletStore) handleGetBlocks(w http.ResponseWriter, r *http.Request) {
+    atomic.AddUint64(&s.metrics.TotalRequests, 1)
+
+    if !s.limiter.Allow() {
+        http.Error(w, "Too many requests", http.StatusTooManyRequests)
+        return
+    }
+
+    s.mu.RLock()
+    blocks := s.blocks
+    s.mu.RUnlock()
+
+    w.Header().Set("Content-Type", "application/json")
+    json.NewEncoder(w).Encode(APIResponse{Success: true, Data: blocks})
+}
+
+func (s *WalletStore) handleGetMetrics(w http.ResponseWriter, r *http.Request) {
+    atomic.AddUint64(&s.metrics.TotalRequests, 1)
+
+    if !s.limiter.Allow() {
+        http.Error(w, "Too many requests", http.StatusTooManyRequests)
+        return
+    }
+
+    s.mu.RLock()
+    metrics := s.metrics
+    s.mu.RUnlock()
+
+    w.Header().Set("Content-Type", "application/json")
+    json.NewEncoder(w).Encode(APIResponse{Success: true, Data: metrics})
+}
+
+func (s *WalletStore) handleWebSocket(w http.ResponseWriter, r *http.Request) {
     conn, err := upgrader.Upgrade(w, r, nil)
     if err != nil {
-        log.Printf("websocket upgrade failed: %v", err)
+        log.Println("WebSocket upgrade error:", err)
         return
     }
+    defer conn.Close()
+
     s.wsMu.Lock()
     s.wsClients[conn] = true
     s.wsMu.Unlock()
-    // Simple read loop to keep connection alive; ignore messages.
+
     for {
-        if _, _, err := conn.ReadMessage(); err != nil {
+        _, _, err := conn.ReadMessage()
+        if err != nil {
+            log.Println("WebSocket read error:", err)
             s.wsMu.Lock()
             delete(s.wsClients, conn)
             s.wsMu.Unlock()
-            conn.Close()
             break
         }
     }
 }
 
-func respondJSON(w http.ResponseWriter, status int, payload APIResponse) {
-    w.Header().Set("Content-Type", "application/json")
-    w.WriteHeader(status)
-    json.NewEncoder(w).Encode(payload)
-}
-
 // ------------------------------------------------------------
-// Main
+// Main Function
 // ------------------------------------------------------------
 
 func main() {
     store := NewWalletStore()
+
     r := mux.NewRouter()
-    // Public endpoints
-    r.HandleFunc("/health", store.healthHandler).Methods("GET")
-    r.HandleFunc("/wallet", store.createWalletHandler).Methods("POST")
-    r.HandleFunc("/wallet/{address}", store.getWalletHandler).Methods("GET")
-    r.HandleFunc("/transfer", store.transferHandler).Methods("POST")
-    r.HandleFunc("/relay", store.relayHandler).Methods("POST")
-    r.HandleFunc("/metrics", store.metricsHandler).Methods("GET")
-    r.HandleFunc("/ws", store.wsHandler)
 
-    srv := &http.Server{Addr: ":8080", Handler: r}
+    r.HandleFunc("/api/wallet", store.handleCreateWallet).Methods("POST")
+    r.HandleFunc("/api/wallet/{address}", store.handleGetWallet).Methods("GET")
+    r.HandleFunc("/api/transfer", store.handleTransfer).Methods("POST")
+    r.HandleFunc("/api/relay", store.handleRelayTx).Methods("POST")
+    r.HandleFunc("/api/tx/{txHash}", store.handleGetTx).Methods("GET")
+    r.HandleFunc("/api/tx/history/{address}", store.handleGetTxHistory).Methods("GET")
+    r.HandleFunc("/api/blocks", store.handleGetBlocks).Methods("GET")
+    r.HandleFunc("/api/metrics", store.handleGetMetrics).Methods("GET")
+    r.HandleFunc("/ws", store.handleWebSocket)
 
-    // Graceful shutdown handling
-    quit := make(chan os.Signal, 1)
-    signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
+    srv := &http.Server{
+        Handler: r,
+        Addr:    "127.0.0.1:8080",
+    }
+
     go func() {
-        <-quit
-        log.Println("Shutting down server...")
-        ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-        defer cancel()
-        if err := srv.Shutdown(ctx); err != nil {
-            log.Fatalf("Server forced to shutdown: %v", err)
+        log.Println("Starting server on :8080")
+        if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+            log.Fatalf("Server error: %v", err)
         }
     }()
 
-    log.Println("Server listening on :8080")
-    if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-        log.Fatalf("listen error: %v", err)
-    }
+    c := make(chan os.Signal, 1)
+    signal.Notify(c, os.Interrupt, syscall.SIGTERM)
+    <-c
+
+    ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+    defer cancel()
+
+    srv.Shutdown(ctx)
     log.Println("Server stopped")
 }
