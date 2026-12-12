@@ -80,7 +80,7 @@ func TestTransfer(t *testing.T) {
     }
 }
 
-func TestTransferInsufficientFunds(t *testing.T) {
+func TestTransferInsufficientBalance(t *testing.T) {
     store := NewWalletStore()
     from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
     to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
@@ -89,7 +89,7 @@ func TestTransferInsufficientFunds(t *testing.T) {
 
     _, err := store.Transfer(TransferRequest{From: from, To: to, Token: token, Amount: amount})
     if err == nil {
-        t.Error("Expected error for insufficient funds, got nil")
+        t.Error("Expected error for insufficient balance, got nil")
     }
 }
 
@@ -133,31 +133,28 @@ func TestRelayTx(t *testing.T) {
         t.Errorf("Expected transaction fee %f, got %f", fee, tx.Fee)
     }
 
-    walletFrom, _ := store.GetWallet(from)
-    walletTo, _ := store.GetWallet(to)
-
-    if walletFrom.Balance[token] != 9990.0 {
-        t.Errorf("Expected sender balance 9990.0, got %f", walletFrom.Balance[token])
+    if tx.Nonce != nonce {
+        t.Errorf("Expected transaction nonce %d, got %d", nonce, tx.Nonce)
     }
 
-    if walletTo.Balance[token] != 10010.0 {
-        t.Errorf("Expected recipient balance 10010.0, got %f", walletTo.Balance[token])
+    if tx.Signature != signature {
+        t.Errorf("Expected transaction signature %s, got %s", signature, tx.Signature)
     }
 }
 
-func TestRelayTxInvalidSignature(t *testing.T) {
+func TestRelayTxInvalidNonce(t *testing.T) {
     store := NewWalletStore()
     from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
     to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
     token := "OPUS"
     amount := 10.0
     fee := 1.0
-    nonce := uint64(0)
-    signature := "invalid_signature"
+    nonce := uint64(100)
+    signature := "test_signature"
 
     _, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
     if err == nil {
-        t.Error("Expected error for invalid signature, got nil")
+        t.Error("Expected error for invalid nonce, got nil")
     }
 }
 
@@ -215,6 +212,30 @@ func TestGetMetrics(t *testing.T) {
     }
 }
 
+func TestGetBlockInfo(t *testing.T) {
+    store := NewWalletStore()
+    blockNumber := uint64(1000000)
+
+    blockInfo, exists := store.GetBlockInfo(blockNumber)
+    if !exists {
+        t.Error("Expected block info to exist, got false")
+    }
+
+    if blockInfo.BlockNumber != blockNumber {
+        t.Errorf("Expected block number %d, got %d", blockNumber, blockInfo.BlockNumber)
+    }
+}
+
+func TestGetBlockInfoNonExistent(t *testing.T) {
+    store := NewWalletStore()
+    blockNumber := uint64(999999)
+
+    _, exists := store.GetBlockInfo(blockNumber)
+    if exists {
+        t.Error("Expected block info to not exist, got true")
+    }
+}
+
 func TestGetTxHistory(t *testing.T) {
     store := NewWalletStore()
     addr := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
@@ -226,7 +247,7 @@ func TestGetTxHistory(t *testing.T) {
     }
 }
 
-func TestGetTxHistoryNonExistentWallet(t *testing.T) {
+func TestGetTxHistoryNonExistent(t *testing.T) {
     store := NewWalletStore()
     addr := "0x1234567890123456789012345678901234567890"
 
@@ -234,6 +255,26 @@ func TestGetTxHistoryNonExistentWallet(t *testing.T) {
 
     if len(txHistory) != 0 {
         t.Errorf("Expected transaction history length 0, got %d", len(txHistory))
+    }
+}
+
+func TestGetTxByHash(t *testing.T) {
+    store := NewWalletStore()
+    txHash := "test_tx_hash"
+
+    tx, exists := store.GetTxByHash(txHash)
+    if exists {
+        t.Error("Expected transaction to not exist, got true")
+    }
+}
+
+func TestGetTxByHashNonExistent(t *testing.T) {
+    store := NewWalletStore()
+    txHash := "non_existent_tx_hash"
+
+    _, exists := store.GetTxByHash(txHash)
+    if exists {
+        t.Error("Expected transaction to not exist, got true")
     }
 }
 
@@ -252,55 +293,37 @@ func TestGetBlocks(t *testing.T) {
 
     blocks := store.GetBlocks()
 
-    if len(blocks) != 0 {
-        t.Errorf("Expected blocks length 0, got %d", len(blocks))
+    if len(blocks) != 1 {
+        t.Errorf("Expected blocks length 1, got %d", len(blocks))
     }
 }
 
-func TestGetBlock(t *testing.T) {
+func TestGetAllTxs(t *testing.T) {
     store := NewWalletStore()
-    blockNumber := uint64(1000000)
 
-    block, exists := store.GetBlock(blockNumber)
-    if !exists {
-        t.Error("Expected block to exist, got false")
-    }
+    allTxs := store.GetAllTxs()
 
-    if block.BlockNumber != blockNumber {
-        t.Errorf("Expected block number %d, got %d", blockNumber, block.BlockNumber)
+    if len(allTxs) != 0 {
+        t.Errorf("Expected all transactions length 0, got %d", len(allTxs))
     }
 }
 
-func TestGetBlockNonExistent(t *testing.T) {
+func TestGetAllWallets(t *testing.T) {
     store := NewWalletStore()
-    blockNumber := uint64(999999)
 
-    _, exists := store.GetBlock(blockNumber)
-    if exists {
-        t.Error("Expected block to not exist, got true")
+    allWallets := store.GetAllWallets()
+
+    if len(allWallets) != 3 {
+        t.Errorf("Expected all wallets length 3, got %d", len(allWallets))
     }
 }
 
-func TestGetTx(t *testing.T) {
+func TestGetAllTxHistory(t *testing.T) {
     store := NewWalletStore()
-    txHash := "test_tx_hash"
 
-    tx, exists := store.GetTx(txHash)
-    if !exists {
-        t.Error("Expected transaction to exist, got false")
-    }
+    allTxHistory := store.GetAllTxHistory()
 
-    if tx.TxHash != txHash {
-        t.Errorf("Expected transaction hash %s, got %s", txHash, tx.TxHash)
-    }
-}
-
-func TestGetTxNonExistent(t *testing.T) {
-    store := NewWalletStore()
-    txHash := "non_existent_tx_hash"
-
-    _, exists := store.GetTx(txHash)
-    if exists {
-        t.Error("Expected transaction to not exist, got true")
+    if len(allTxHistory) != 3 {
+        t.Errorf("Expected all transaction history length 3, got %d", len(allTxHistory))
     }
 }

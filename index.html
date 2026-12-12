@@ -176,29 +176,97 @@
                         </div>
                     </div>
 
-                    <button class="primary-btn" id="swap-execute-btn">Execute Swap</button>
+                    <button class="primary-btn" id="swap-execute-btn">Swap</button>
                 </div>
             </div>
         </div>
 
-        <!-- Right Column: Additional Widgets -->
+        <!-- Right Column: Activity Feed & Quick Actions -->
         <div class="col-4">
             <div class="card">
-                <div class="card-header"><h2>Portfolio Overview</h2></div>
-                <div class="card-body">
-                    <p>Coming soon: detailed asset breakdown, NFT gallery, recent activity.</p>
+                <div class="card-header">
+                    <h2>Recent Activity</h2>
+                </div>
+                <ul class="activity-list" id="activity-feed">
+                    <li>Loading recent transactions…</li>
+                </ul>
+            </div>
+            <div class="card margin-top">
+                <div class="card-header">
+                    <h2>Quick Actions</h2>
+                </div>
+                <div class="quick-actions">
+                    <button class="secondary-btn" id="deposit-btn">Deposit</button>
+                    <button class="secondary-btn" id="withdraw-btn">Withdraw</button>
+                    <button class="secondary-btn" id="stake-btn">Stake OPUS</button>
                 </div>
             </div>
         </div>
     </main>
 
+    <!-- Footer -->
     <footer>
         <div class="footer-content">
             <span>&copy; 2026 Magnum Opus. All rights reserved.</span>
-            <a href="README.md" target="_blank">Documentation</a>
+            <a href="https://github.com/magnum-opus" target="_blank" rel="noopener">GitHub</a>
         </div>
     </footer>
 
+    <!-- External Libraries -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
     <script src="app.js"></script>
+    <script>
+        // Theme toggle logic
+        const themeToggle = document.getElementById('theme-toggle');
+        const root = document.documentElement;
+        const currentTheme = localStorage.getItem('theme') || 'dark';
+        if (currentTheme === 'light') {
+            root.classList.remove('dark');
+            root.classList.add('light');
+        } else {
+            root.classList.remove('light');
+            root.classList.add('dark');
+        }
+        themeToggle.addEventListener('click', () => {
+            if (root.classList.contains('dark')) {
+                root.classList.replace('dark', 'light');
+                localStorage.setItem('theme', 'light');
+            } else {
+                root.classList.replace('light', 'dark');
+                localStorage.setItem('theme', 'dark');
+            }
+        });
+
+        // Simple wallet connect placeholder
+        const connectBtn = document.getElementById('connect-wallet-btn');
+        const walletText = document.getElementById('wallet-btn-text');
+        let walletConnected = false;
+        connectBtn.addEventListener('click', () => {
+            walletConnected = !walletConnected;
+            walletText.textContent = walletConnected ? 'Disconnect Wallet' : 'Connect Wallet';
+            // In a real implementation you would invoke Web3 provider here.
+        });
+
+        // Initialize Chart.js placeholder chart
+        const ctx = document.getElementById('main-chart-canvas').getContext('2d');
+        const placeholderChart = new Chart(ctx, {
+            type: 'line',
+            data: {
+                labels: Array.from({length: 24}, (_, i) => `${i}:00`),
+                datasets: [{
+                    label: 'OPUS/USD',
+                    data: Array.from({length: 24}, () => (Math.random() * 10 + 35).toFixed(2)),
+                    borderColor: '#4fd1c5',
+                    backgroundColor: 'rgba(79,209,197,0.1)',
+                    tension: 0.4,
+                }]
+            },
+            options: {
+                responsive: true,
+                plugins: { legend: { display: false } },
+                scales: { y: { beginAtZero: false } }
+            }
+        });
+    </script>
 </body>
 </html>
