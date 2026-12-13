@@ -163,13 +163,15 @@ namespace MagnumOpus.Backend.Core
 
         public byte[] GetRawPayloadBytes()
         {
-            return Encoding.UTF8.GetBytes(ToString());
+            // Use immutable fields for signing payload, not ToString() which includes mutable status
+            var payload = $"{Id}:{Sender}:{Recipient}:{Amount}:{Fee}:{Nonce}:{TokenSymbol}:{Type}:{Payload}:{Timestamp:O}";
+            return Encoding.UTF8.GetBytes(payload);
         }
 
         public string ComputeHash()
         {
             using var sha256 = SHA256.Create();
-            var rawString = $"{Id}:{Sender}:{Recipient}:{Amount}:{Fee}:{Nonce}:{TokenSymbol}:{Type}:{Payload}";
+            var rawString = $"{Id}:{Sender}:{Recipient}:{Amount}:{Fee}:{Nonce}:{TokenSymbol}:{Type}:{Payload}:{Timestamp:O}";
             var bytes = Encoding.UTF8.GetBytes(rawString);
             var hash = sha256.ComputeHash(bytes);
             return Convert.ToHexString(hash).ToLowerInvariant();
@@ -189,6 +191,7 @@ namespace MagnumOpus.Backend.Core
 
         /// <summary>
         /// Simulated signing using a private key string.
+        /// NOTE: This is a simulation only. Production code should use proper cryptographic signing (ECDSA, Ed25519).
         /// </summary>
         public void Sign(string privateKey)
         {
@@ -196,21 +199,34 @@ namespace MagnumOpus.Backend.Core
                 throw new ArgumentException("Private key must be provided for signing.");
 
             using var sha256 = SHA256.Create();
-            var combined = Encoding.UTF8.GetBytes(ComputeHash() + privateKey);
+            var payloadBytes = GetRawPayloadBytes();
+            var keyBytes = Encoding.UTF8.GetBytes(privateKey);
+            var combined = new byte[payloadBytes.Length + keyBytes.Length];
+            Buffer.BlockCopy(payloadBytes, 0, combined, 0, payloadBytes.Length);
+            Buffer.BlockCopy(keyBytes, 0, combined, payloadBytes.Length, keyBytes.Length);
             var sigBytes = sha256.ComputeHash(combined);
             Signature = Convert.ToBase64String(sigBytes);
         }
 
         /// <summary>
         /// Simulated signature verification using a public key string.
+        /// NOTE: This is a simulation only. Production code should use proper cryptographic verification.
         /// </summary>
         public bool VerifySignature(string publicKey)
         {
             if (string.IsNullOrEmpty(publicKey)) return false;
+            if (string.IsNullOrEmpty(Signature)) return false;
+
             using var sha256 = SHA256.Create();
-            var combined = Encoding.UTF8.GetBytes(ComputeHash() + publicKey);
+            var payloadBytes = GetRawPayloadBytes();
+            var keyBytes = Encoding.UTF8.GetBytes(publicKey);
+            var combined = new byte[payloadBytes.Length + keyBytes.Length];
+            Buffer.BlockCopy(payloadBytes, 0, combined, 0, payloadBytes.Length);
+            Buffer.BlockCopy(keyBytes, 0, combined, payloadBytes.Length, keyBytes.Length);
             var expected = Convert.ToBase64String(sha256.ComputeHash(combined));
-            return expected == Signature;
+            return CryptographicOperations.FixedTimeEquals(
+                Encoding.UTF8.GetBytes(expected),
+                Encoding.UTF8.GetBytes(Signature));
         }
     }
 
@@ -243,6 +259,7 @@ namespace MagnumOpus.Backend.Core
         private readonly TimeSpan _processingDelay = TimeSpan.FromMilliseconds(50);
         private readonly ConcurrentDictionary<string, Transaction> _processedTransactions = new();
         private readonly ConcurrentDictionary<string, TransactionReceipt> _receipts = new();
+        private readonly object _metricsLock = new();
 
         private long _totalEnqueued;
         private long _totalProcessed;
@@ -250,176 +267,348 @@ namespace MagnumOpus.Backend.Core
         private long _failedCount;
         private long _totalGasUsed;
         private decimal _totalFeesCollected;
-        private double _averageProcessingMs;
-        private int _activeQueueDepth;
+        private double _totalProcessingTimeMs;
+        private long _currentBlockHeight = 1000000;
+        private bool _disposed;
 
-        public TransactionProcessor(int channelCapacity = 10000)
+        /// <summary>
+        /// Event raised after a transaction has been processed and confirmed.
+        /// </summary>
+        public event Func<Transaction, Task>? TransactionProcessed;
+
+        /// <summary>
+        /// Event raised when a transaction processing fails.
+        /// </summary>
+        public event Func<Transaction, Exception?, Task>? TransactionFailed;
+
+        /// <summary>
+        /// Event raised whenever a transaction status changes.
+        /// </summary>
+        public event Action<Transaction, TransactionStatus>? StatusChanged;
+
+        /// <summary>
+        /// Number of transactions currently waiting in the channel queue.
+        /// </summary>
+        public int QueuedCount => _channel.Reader.Count;
+
+        /// <summary>
+        /// Total number of transactions processed (both confirmed and failed).
+        /// </summary>
+        public int ProcessedCount => _processedTransactions.Count;
+
+        /// <summary>
+        /// Initializes a new instance of the <see cref="TransactionProcessor"/> class.
+        /// </summary>
+        /// <param name="logger">Optional logger instance.</param>
+        /// <param name="boundedCapacity">Maximum capacity of the internal channel.</param>
+        public TransactionProcessor(ILogger<TransactionProcessor>? logger = null, int boundedCapacity = 10_000)
         {
-            var channelOptions = new BoundedChannelOptions(channelCapacity)
+            _logger = logger ?? NullLogger<TransactionProcessor>.Instance;
+            var options = new BoundedChannelOptions(boundedCapacity)
             {
-                Full = true,
+                FullMode = BoundedChannelFullMode.Wait,
                 SingleReader = true,
-                SingleWriter = false,
-                AllowSynchronousContinuations = false,
-                CancelOnClose = true
+                SingleWriter = false
             };
-            _channel = Channel.CreateBounded<Transaction>(channelCapacity);
-            _logger = NullLogger<TransactionProcessor>.Instance;
-            _backgroundTask = Task.Run(async () => await ProcessQueueAsync(_cts.Token));
+            _channel = Channel.CreateBounded<Transaction>(options);
+            _backgroundTask = Task.Run(ProcessLoopAsync);
+            _logger.LogInformation("TransactionProcessor started with capacity {Capacity}.", boundedCapacity);
         }
 
-        public async IAsyncEnumerable<Transaction> ReadBatchAsync(int batchSize = 100)
+        /// <summary>
+        /// Enqueue a transaction for asynchronous processing pipeline.
+        /// </summary>
+        /// <param name="tx">The transaction to enqueue.</param/// <param name="cancellationToken">Cancellation token.</param>
+        /// <returns>A ValueTask that completes when the transaction is enqueued.</returns>
+        public async ValueTask EnqueueAsync(Transaction tx, CancellationToken cancellationToken = default)
         {
-            while (_channel.Reader.TryRead(out var batch))
+            if (tx == null) throw new ArgumentNullException(nameof(tx));
+            if (_disposed) throw new ObjectDisposedException(nameof(TransactionProcessor));
+
+            tx.UpdateStatus(TransactionStatus.Queued);
+            NotifyStatusChange(tx, TransactionStatus.Queued);
+
+            var written = await _channel.Writer.WriteAsync(tx, cancellationToken).ConfigureAwait(false);
+            if (!written)
             {
-                var count = 0;
+                throw new InvalidOperationException("Channel closed before transaction could be enqueued.");
+            }
+
+            Interlocked.Increment(ref _totalEnqueued);
+        }
+
+        /// <summary>
+        /// Enqueue multiple transactions as a batch.
+        /// </summary>
+        public async ValueTask EnqueueBatchAsync(IEnumerable<Transaction> transactions, CancellationToken cancellationToken = default)
+        {
+            if (transactions == null) throw new ArgumentNullException(nameof(transactions));
+            if (_disposed) throw new ObjectDisposedException(nameof(TransactionProcessor));
+
+            foreach (var tx in transactions)
+            {
+                if (tx == null) continue;
+                tx.UpdateStatus(TransactionStatus.Queued);
+                NotifyStatusChange(tx, TransactionStatus.Queued);
+                await _channel.Writer.WriteAsync(tx, cancellationToken).ConfigureAwait(false);
+                Interlocked.Increment(ref _totalEnqueued);
+            }
+        }
+
+        /// <summary>
+        /// Read a batch of transactions from the queue for external processing.
+        /// </summary>
+        public async IAsyncEnumerable<Transaction> ReadBatchAsync(int batchSize = 100, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken cancellationToken = default)
+        {
+            if (_disposed) throw new ObjectDisposedException(nameof(TransactionProcessor));
+            if (batchSize <= 0) throw new ArgumentOutOfRangeException(nameof(batchSize));
+
+            int count = 0;
+            while (count < batchSize && await _channel.Reader.WaitToReadAsync(cancellationToken).ConfigureAwait(false))
+            {
                 while (count < batchSize && _channel.Reader.TryRead(out var tx))
                 {
                     yield return tx;
                     count++;
                 }
-                if (count > 0) await Task.Delay(1).ConfigureAwait(false);
             }
         }
 
-        public void Enqueue(Transaction transaction)
+        /// <summary>
+        /// Get a transaction receipt by transaction ID.
+        /// </summary>
+        public bool TryGetReceipt(string transactionId, out TransactionReceipt? receipt)
         {
-            if (transaction == null) throw new ArgumentNullException(nameof(transaction));
-            if (!transaction.IsValid()) throw new InvalidOperationException("Cannot enqueue invalid transaction.");
-            _channel.Writer.WriteAsync(transaction).GetAwaiter().GetResult();
-            Interlocked.Increment(ref _totalEnqueued);
+            return _receipts.TryGetValue(transactionId, out receipt);
         }
 
-        public IReadOnlyCollection<Transaction> GetProcessedTransactions()
+        /// <summary>
+        /// Get a processed transaction by ID.
+        /// </summary>
+        public bool TryGetTransaction(string transactionId, out Transaction? transaction)
         {
-            return _processedTransactions.Values.ToList().AsReadOnly();
+            return _processedTransactions.TryGetValue(transactionId, out transaction);
         }
 
-        public IReadOnlyCollection<TransactionReceipt> GetReceipts()
-        {
-            return _receipts.Values.ToList().AsReadOnly();
-        }
-
+        /// <summary>
+        /// Get current processor metrics.
+        /// </summary>
         public ProcessorMetrics GetMetrics()
         {
-            return new ProcessorMetrics
+            lock (_metricsLock)
             {
-                TotalEnqueued = _totalEnqueued,
-                TotalProcessed = _totalProcessed,
-                ConfirmedCount = _confirmedCount,
-                FailedCount = _failedCount,
-                TotalGasUsed = _totalGasUsed,
-                TotalFeesCollected = _totalFeesCollected,
-                AverageProcessingMs = _averageProcessingMs,
-                ActiveQueueDepth = _activeQueueDepth
+                return new ProcessorMetrics
+                {
+                    TotalEnqueued = _totalEnqueued,
+                    TotalProcessed = _totalProcessed,
+                    ConfirmedCount = _confirmedCount,
+                    FailedCount = _failedCount,
+                    TotalGasUsed = _totalGasUsed,
+                    TotalFeesCollected = _totalFeesCollected,
+                    AverageProcessingMs = _totalProcessed > 0 ? _totalProcessingTimeMs / _totalProcessed : 0,
+                    ActiveQueueDepth = _channel.Reader.Count
+                };
+            }
+        }
+
+        /// <summary>
+        /// Get current block height (simulated).
+        /// </summary>
+        public long CurrentBlockHeight => Interlocked.Read(ref _currentBlockHeight);
+
+        private async Task ProcessLoopAsync()
+        {
+            try
+            {
+                await foreach (var tx in _channel.Reader.ReadAllAsync(_cts.Token).ConfigureAwait(false))
+                {
+                    if (_cts.Token.IsCancellationRequested) break;
+                    await ProcessTransactionAsync(tx).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException) when (_cts.Token.IsCancellationRequested)
+            {
+                // Expected on shutdown
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Transaction processing loop terminated unexpectedly.");
+            }
+        }
+
+        private async Task ProcessTransactionAsync(Transaction tx)
+        {
+            var stopwatch = Stopwatch.StartNew();
+            try
+            {
+                tx.UpdateStatus(TransactionStatus.Processing);
+                NotifyStatusChange(tx, TransactionStatus.Processing);
+
+                // Validate transaction
+                if (!tx.IsValid())
+                {
+                    tx.UpdateStatus(TransactionStatus.Rejected, "Transaction validation failed");
+                    await HandleFailureAsync(tx, new InvalidOperationException("Transaction validation failed")).ConfigureAwait(false);
+                    return;
+                }
+
+                // Simulate network validation
+                if (!tx.ValidateNetworkConstraints())
+                {
+                    tx.UpdateStatus(TransactionStatus.Rejected, "Network constraints validation failed");
+                    await HandleFailureAsync(tx, new InvalidOperationException("Network constraints validation failed")).ConfigureAwait(false);
+                    return;
+                }
+
+                // Simulate processing delay
+                await Task.Delay(_processingDelay, _cts.Token).ConfigureAwait(false);
+
+                // Simulate gas usage based on transaction type
+                tx.GasUsed = tx.Type switch
+                {
+                    TransactionType.Transfer => 21000,
+                    TransactionType.ContractCall => 50000,
+                    TransactionType.TokenMint => 65000,
+                    TransactionType.TokenBurn => 30000,
+                    TransactionType.LiquiditySwap => 150000,
+                    TransactionType.StakingDeposit => 45000,
+                    TransactionType.NFTMint => 80000,
+                    _ => 21000
+                };
+
+                // Calculate fee paid
+                tx.FeePaid = tx.Fee + (tx.GasUsed * 0.00001m);
+
+                // Assign block index
+                tx.BlockIndex = Interlocked.Increment(ref _currentBlockHeight);
+                tx.ReceiptId = Guid.NewGuid().ToString("N");
+
+                // Create receipt
+                var receipt = new TransactionReceipt
+                {
+                    ReceiptId = tx.ReceiptId,
+                    TransactionId = tx.Id,
+                    TransactionHash = tx.ComputeHash(),
+                    BlockIndex = tx.BlockIndex,
+                    GasUsed = tx.GasUsed,
+                    FeePaid = tx.FeePaid,
+                    Status = TransactionStatus.Confirmed,
+                    Timestamp = DateTime.UtcNow,
+                    Logs = new List<string> { $"Transaction {tx.Id} confirmed in block {tx.BlockIndex}" }
+                };
+
+                tx.UpdateStatus(TransactionStatus.Confirmed);
+                NotifyStatusChange(tx, TransactionStatus.Confirmed);
+
+                _processedTransactions[tx.Id] = tx;
+                _receipts[tx.Id] = receipt;
+
+                Interlocked.Increment(ref _totalProcessed);
+                Interlocked.Increment(ref _confirmedCount);
+                Interlocked.Add(ref _totalGasUsed, tx.GasUsed);
+                Interlocked.Add(ref _totalFeesCollected, tx.FeePaid);
+
+                // Fire event
+                if (TransactionProcessed != null)
+                {
+                    try { await TransactionProcessed(tx).ConfigureAwait(false); }
+                    catch (Exception ex) { _logger.LogWarning(ex, "TransactionProcessed event handler threw exception."); }
+                }
+            }
+            catch (OperationCanceledException) when (_cts.Token.IsCancellationRequested)
+            {
+                tx.UpdateStatus(TransactionStatus.Cancelled, "Processing cancelled during shutdown");
+                NotifyStatusChange(tx, TransactionStatus.Cancelled);
+            }
+            catch (Exception ex)
+            {
+                tx.UpdateStatus(TransactionStatus.Failed, ex.Message);
+                await HandleFailureAsync(tx, ex).ConfigureAwait(false);
+            }
+            finally
+            {
+                stopwatch.Stop();
+                lock (_metricsLock)
+                {
+                    _totalProcessingTimeMs += stopwatch.Elapsed.TotalMilliseconds;
+                }
+            }
+        }
+
+        private async Task HandleFailureAsync(Transaction tx, Exception? ex)
+        {
+            Interlocked.Increment(ref _totalProcessed);
+            Interlocked.Increment(ref _failedCount);
+            _processedTransactions[tx.Id] = tx;
+
+            var receipt = new TransactionReceipt
+            {
+                ReceiptId = Guid.NewGuid().ToString("N"),
+                TransactionId = tx.Id,
+                TransactionHash = tx.ComputeHash(),
+                BlockIndex = -1,
+                GasUsed = 0,
+                FeePaid = 0,
+                Status = tx.Status,
+                Timestamp = DateTime.UtcNow,
+                Logs = new List<string> { ex?.Message ?? "Unknown error" }
             };
+            _receipts[tx.Id] = receipt;
+
+            if (TransactionFailed != null)
+            {
+                try { await TransactionFailed(tx, ex).ConfigureAwait(false); }
+                catch (Exception handlerEx) { _logger.LogWarning(handlerEx, "TransactionFailed event handler threw exception."); }
+            }
         }
 
-        private async Task ProcessQueueAsync(CancellationToken cancellationToken)
+        private void NotifyStatusChange(Transaction tx, TransactionStatus newStatus)
         {
-            while (!cancellationToken.IsCancellationRequested)
+            try
             {
-                try
-                {
-                    var transaction = await _channel.Reader.ReadAsync(cancellationToken).ConfigureAwait(false);
-
-                    if (transaction == null) break;
-
-                    Interlocked.Increment(ref _activeQueueDepth);
-                    var stopwatch = System.Diagnostics.Stopwatch.StartNew();
-
-                    try
-                    {
-                        await ProcessTransactionAsync(transaction, cancellationToken).ConfigureAwait(false);
-
-                        Interlocked.Increment(ref _confirmedCount);
-                        Interlocked.Increment(ref _totalGasUsed, GasUsed);
-                        Interlocked.Add(ref _totalFeesCollected, Fee);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger?.LogError(ex, "Transaction processing failed: {TxId}", transaction.Id);
-                        transaction.UpdateStatus(TransactionStatus.Failed, ex.Message);
-                        Interlocked.Increment(ref _failedCount);
-                    }
-                    finally
-                    {
-                        Interlocked.Decrement(ref _activeQueueDepth);
-                        Interlocked.Increment(ref _totalProcessed);
-                    }
-                }
-                catch (OperationCanceledException)
-                {
-                    break;
-                }
-                catch (Exception ex)
-                {
-                    _logger?.LogError(ex, "Queue processing error");
-                }
+                StatusChanged?.Invoke(tx, newStatus);
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning(ex, "StatusChanged event handler threw exception.");
             }
         }
 
-        private async Task ProcessTransactionAsync(Transaction transaction, CancellationToken cancellationToken)
-        {
-            if (transaction.Type == TransactionType.Transfer)
-            {
-                await Task.Delay(1, cancellationToken).ConfigureAwait(false); // Simulated processing
-                transaction.GasUsed = 21000;
-                transaction.UpdateStatus(TransactionStatus.Confirmed);
-            }
-            else if (transaction.Type == TransactionType.ContractCall)
-            {
-                await Task.Delay(5, cancellationToken).ConfigureAwait(false);
-                transaction.GasUsed = 50000;
-                transaction.UpdateStatus(TransactionStatus.Confirmed);
-            }
-            else if (transaction.Type == TransactionType.TokenMint)
-            {
-                await Task.Delay(10, cancellationToken).ConfigureAwait(false);
-                transaction.GasUsed = 100000;
-                transaction.UpdateStatus(TransactionStatus.Confirmed);
-            }
-            else if (transaction.Type == TransactionType.TokenBurn)
-            {
-                await Task.Delay(5, cancellationToken).ConfigureAwait(false);
-                transaction.GasUsed = 50000;
-                transaction.UpdateStatus(TransactionStatus.Confirmed);
-            }
-            else if (transaction.Type == TransactionType.StakingDeposit)
-            {
-                await Task.Delay(15, cancellationToken).ConfigureAwait(false);
-                transaction.GasUsed = 80000;
-                transaction.UpdateStatus(TransactionStatus.Confirmed);
-            }
-            else if (transaction.Type == TransactionType.LiquiditySwap)
-            {
-                await Task.Delay(20, cancellationToken).ConfigureAwait(false);
-                transaction.GasUsed = 150000;
-                transaction.UpdateStatus(TransactionStatus.Confirmed);
-            }
-            else if (transaction.Type == TransactionType.NFTMint)
-            {
-                await Task.Delay(15, cancellationToken).ConfigureAwait(false);
-                transaction.GasUsed = 75000;
-                transaction.UpdateStatus(TransactionStatus.Confirmed);
-            }
-            else
-            {
-                transaction.UpdateStatus(TransactionStatus.Rejected, "Unknown transaction type");
-                throw new InvalidOperationException("Unknown transaction type");
-            }
-        }
-
-        public void Dispose()
-        {
-            _cts.Cancel();
-            _channel.Writer.Complete();
-        }
-
+        /// <summary>
+        /// Gracefully shutdown the processor, waiting for queued transactions to complete.
+        /// </summary>
         public async ValueTask DisposeAsync()
         {
-            Dispose();
-            await _backgroundTask.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+            if (_disposed) return;
+            _disposed = true;
+
+            _channel.Writer.Complete();
+            _cts.Cancel();
+
+            try
+            {
+                await _backgroundTask.ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Error during TransactionProcessor shutdown.");
+            }
+
+            _cts.Dispose();
+            _logger.LogInformation("TransactionProcessor stopped. Processed: {Count}", _totalProcessed);
+        }
+
+        /// <summary>
+        /// Synchronous dispose - calls DisposeAsync and waits.
+        /// </summary>
+        public void Dispose()
+        {
+            DisposeAsync().AsTask().GetAwaiter().GetResult();
+            GC.SuppressFinalize(this);
         }
     }
 }
