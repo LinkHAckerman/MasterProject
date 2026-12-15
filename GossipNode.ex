@@ -288,58 +288,15 @@ defmodule GossipNode.Mempool do
       iex> GossipNode.Mempool.submit_tx(%{from: "alice", to: "bob", amount: 100})
       {:ok, "abc123"}
   """
-  @spec submit_tx(map()) :: {:ok, binary()} | {:error, atom()}
+  @spec submit_tx(tx()) :: {:ok, tx_hash()} | {:error, atom()}
   def submit_tx(tx) do
     GenServer.call(__MODULE__, {:submit_tx, tx})
   end
 
   @doc """
-  Retrieves a transaction by its hash.
-  
-  ## Examples
-
-      iex> GossipNode.Mempool.get_tx("abc123")
-      {:ok, %{from: "alice", to: "bob", amount: 100}}
+  Handles the submit_tx call.
   """
-  @spec get_tx(binary()) :: {:ok, map()} | {:error, atom()}
-  def get_tx(hash) do
-    GenServer.call(__MODULE__, {:get_tx, hash})
-  end
-
-  @doc """
-  Removes a transaction from the mempool.
-  
-  ## Examples
-
-      iex> GossipNode.Mempool.remove_tx("abc123")
-      :ok
-  """
-  @spec remove_tx(binary()) :: :ok | {:error, atom()}
-  def remove_tx(hash) do
-    GenServer.call(__MODULE__, {:remove_tx, hash})
-  end
-
-  @doc """
-  Retrieves all transactions in the mempool.
-  
-  ## Examples
-
-      iex> GossipNode.Mempool.get_all_txs()
-      {:ok, [%{from: "alice", to: "bob", amount: 100}, %{from: "bob", to: "alice", amount: 50}]}
-  """
-  @spec get_all_txs() :: {:ok, list(map())} | {:error, atom()}
-  def get_all_txs() do
-    GenServer.call(__MODULE__, :get_all_txs)
-  end
-
-  @doc """
-  Handles incoming messages.
-  """
-  @impl true
-  @spec handle_call({:submit_tx, map()}, from(), state()) :: {:reply, {:ok, binary()} | {:error, atom()}, state()} | {:noreply, state()}
-  @spec handle_call({:get_tx, binary()}, from(), state()) :: {:reply, {:ok, map()} | {:error, atom()}, state()} | {:noreply, state()}
-  @spec handle_call({:remove_tx, binary()}, from(), state()) :: {:reply, :ok | {:error, atom()}, state()} | {:noreply, state()}
-  @spec handle_call(:get_all_txs, from(), state()) :: {:reply, {:ok, list(map())} | {:error, atom()}, state()} | {:noreply, state()}
+  @spec handle_call({:submit_tx, tx()}, _from, state()) :: {:reply, {:ok, tx_hash()} | {:error, atom()}, state()} | {:noreply, state()}
   def handle_call({:submit_tx, tx}, _from, state) do
     case Protocol.validate_tx_payload(tx) do
       :ok ->
@@ -355,305 +312,151 @@ defmodule GossipNode.Mempool do
     end
   end
 
-  def handle_call({:get_tx, hash}, _from, state) do
-    if MapSet.member?(state, hash) do
-      {:reply, {:ok, get_tx_from_state(hash, state)}, state}
-    else
-      {:reply, {:error, :tx_not_found}, state}
-    end
-  end
-
-  def handle_call({:remove_tx, hash}, _from, state) do
-    if MapSet.member?(state, hash) do
-      new_state = MapSet.delete(state, hash)
-      {:reply, :ok, new_state}
-    else
-      {:reply, {:error, :tx_not_found}, state}
-    end
-  end
-
-  def handle_call(:get_all_txs, _from, state) do
-    txs = Enum.map(MapSet.to_list(state), &get_tx_from_state(&1, state))
-    {:reply, {:ok, txs}, state}
-  end
-
   @doc """
-  Calculates the hash of a transaction.
-  """
-  @spec calculate_tx_hash(map()) :: binary()
-  defp calculate_tx_hash(tx) do
-    tx_string = Enum.join(Map.to_list(tx), "")
-    :crypto.hash(:sha256, tx_string)
-  end
-
-  @doc """
-  Retrieves a transaction from the state by its hash.
-  """
-  @spec get_tx_from_state(binary(), MapSet.t()) :: map()
-  defp get_tx_from_state(hash, state) do
-    # In a real implementation, you would store the full transaction in the state
-    # For simplicity, we'll just return a dummy transaction here
-    %{from: "alice", to: "bob", amount: 100}
-  end
-end
-
-defmodule GossipNode.GossipServer do
-  @moduledoc """
-  The GossipNode GossipServer module.
-  Handles message broadcasting, peer management, and message deduplication.
-  """
-  use GenServer
-
-  alias GossipNode.Protocol
-  alias GossipNode.Mempool
-
-  @type peer_id :: pid() | binary()
-  @type tx_hash :: binary()
-  @type state :: %{
-          peers: MapSet.t(peer_id()),
-          seen_messages: Map.new(tx_hash(), :ets.timestamp()),
-          peer_rates: Map.new(peer_id(), {:rate_limiter, :rate_limiter_state})
-        }
-
-  @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
-  def start_link(_args) do
-    GenServer.start_link(__MODULE__, %{
-      peers: MapSet.new(),
-      seen_messages: Map.new(),
-      peer_rates: Map.new()
-    }, name: __MODULE__)
-  end
-
-  @doc """
-  Adds a peer to the gossip server.
+  Calculates the SHA-256 hash of a transaction.
   
   ## Examples
 
-      iex> GossipNode.GossipServer.add_peer(self())
-      :ok
+      iex> GossipNode.Mempool.calculate_tx_hash(%{from: "alice", to: "bob", amount: 100})
+      "abc123"
   """
-  @spec add_peer(peer_id()) :: :ok | {:error, atom()}
-  def add_peer(peer) do
-    GenServer.call(__MODULE__, {:add_peer, peer})
+  @spec calculate_tx_hash(tx()) :: tx_hash()
+  def calculate_tx_hash(tx) do
+    :crypto.hash(:sha256, :erlang.term_to_binary(tx))
   end
 
   @doc """
-  Removes a peer from the gossip server.
-  
-  ## Examples
-
-      iex> GossipNode.GossipServer.remove_peer(self())
-      :ok
+  Handles the default call.
   """
-  @spec remove_peer(peer_id()) :: :ok | {:error, atom()}
-  def remove_peer(peer) do
-    GenServer.call(__MODULE__, {:remove_peer, peer})
-  end
-
-  @doc """
-  Broadcasts a message to all peers.
-  
-  ## Examples
-
-      iex> GossipNode.GossipServer.broadcast(%{type: :tx, hash: "abc123", tx: %{from: "alice", to: "bob", amount: 100}, ttl: 5})
-      :ok
-  """
-  @spec broadcast(gossip_message()) :: :ok | {:error, atom()}
-  def broadcast(msg) do
-    GenServer.call(__MODULE__, {:broadcast, msg})
-  end
-
-  @doc """
-  Handles incoming messages.
-  """
-  @impl true
-  @spec handle_call({:add_peer, peer_id()}, from(), state()) :: {:reply, :ok | {:error, atom()}, state()} | {:noreply, state()}
-  @spec handle_call({:remove_peer, peer_id()}, from(), state()) :: {:reply, :ok | {:error, atom()}, state()} | {:noreply, state()}
-  @spec handle_call({:broadcast, gossip_message()}, from(), state()) :: {:reply, :ok | {:error, atom()}, state()} | {:noreply, state()}
-  def handle_call({:add_peer, peer}, _from, state) do
-    new_state = Map.put(state, :peers, MapSet.put(state.peers, peer))
-    {:reply, :ok, new_state}
-  end
-
-  def handle_call({:remove_peer, peer}, _from, state) do
-    new_state = Map.put(state, :peers, MapSet.delete(state.peers, peer))
-    {:reply, :ok, new_state}
-  end
-
-  def handle_call({:broadcast, msg}, _from, state) do
-    case Protocol.validate_msg(msg) do
-      {:ok, valid_msg} ->
-        case msg.type do
-          :tx ->
-            if is_duplicate?(valid_msg, state) do
-              {:reply, {:error, :duplicate_message}, state}
-            else
-              new_state = update_seen_messages(valid_msg, state)
-              broadcast_to_peers(valid_msg, state.peers)
-              {:reply, :ok, new_state}
-            end
-          _ ->
-            broadcast_to_peers(valid_msg, state.peers)
-            {:reply, :ok, state}
-        end
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
-    end
-  end
-
-  @doc """
-  Checks if a message is a duplicate.
-  """
-  @spec is_duplicate?(gossip_message(), state()) :: boolean()
-  defp is_duplicate?(%{type: :tx, hash: hash}, state) do
-    Map.has_key?(state.seen_messages, hash)
-  end
-
-  defp is_duplicate?(_msg, _state), do: false
-
-  @doc """
-  Updates the seen messages cache with a new message.
-  """
-  @spec update_seen_messages(gossip_message(), state()) :: state()
-  defp update_seen_messages(%{type: :tx, hash: hash}, state) do
-    now = :ets.timestamp()
-    new_seen_messages = Map.put(state.seen_messages, hash, now)
-    Map.put(state, :seen_messages, new_seen_messages)
-  end
-
-  defp update_seen_messages(_msg, state), do: state
-
-  @doc """
-  Broadcasts a message to all peers.
-  """
-  @spec broadcast_to_peers(gossip_message(), MapSet.t(peer_id())) :: :ok
-  defp broadcast_to_peers(msg, peers) do
-    Enum.each(peers, fn peer ->
-      send(peer, {:gossip_message, msg})
-    end)
-    :ok
-  end
-
-  @doc """
-  Handles periodic cleanup of expired messages.
-  """
-  @impl true
-  @spec handle_info(:cleanup, state()) :: {:noreply, state()}
-  def handle_info(:cleanup, state) do
-    now = :ets.timestamp()
-    expiration_time = now - 3600 * 1000  # 1 hour in milliseconds
-    new_seen_messages = Map.filter(state.seen_messages, fn _hash, timestamp ->
-      timestamp >= expiration_time
-    end)
-    new_state = Map.put(state, :seen_messages, new_seen_messages)
-    {:noreply, new_state}
-  end
-
-  @doc """
-  Starts the periodic cleanup timer.
-  """
-  @impl true
-  @spec init(state()) :: {:ok, state()} | {:stop, reason()}
-  def init(state) do
-    Process.send_after(self(), :cleanup, 3600 * 1000)  # 1 hour in milliseconds
-    {:ok, state}
-  end
+  @spec handle_call(term(), _from, state()) :: {:noreply, state()}
+  def handle_call(_msg, _from, state), do: {:noreply, state}
 end
 
 defmodule GossipNode.PeerRateLimiter do
   @moduledoc """
   The GossipNode PeerRateLimiter module.
-  Implements per-peer rate limiting for message processing.
+  Implements per-peer rate limiting to prevent abuse.
   """
   use GenServer
 
   @type peer_id :: pid() | binary()
-  @type rate_limiter_state :: {:rate_limiter, :rate_limiter_state}
-  @type state :: Map.new(peer_id(), rate_limiter_state)
+  @type rate_limit :: %{
+          required(:limit) => non_neg_integer(),
+          required(:window) => non_neg_integer(),
+          required(:count) => non_neg_integer(),
+          required(:last_reset) => non_neg_integer()
+        }
 
   @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
   def start_link(_args) do
-    GenServer.start_link(__MODULE__, Map.new(), name: __MODULE__)
+    GenServer.start_link(__MODULE__, %{}, name: __MODULE__)
   end
 
   @doc """
-  Adds a peer to the rate limiter.
+  Checks if a peer is allowed to send a message.
   
   ## Examples
 
-      iex> GossipNode.PeerRateLimiter.add_peer(self())
+      iex> GossipNode.PeerRateLimiter.check_peer("peer_id")
       :ok
+
+      iex> GossipNode.PeerRateLimiter.check_peer("peer_id")
+      {:error, :rate_limit_exceeded}
   """
-  @spec add_peer(peer_id()) :: :ok | {:error, atom()}
-  def add_peer(peer) do
-    GenServer.call(__MODULE__, {:add_peer, peer})
+  @spec check_peer(peer_id()) :: :ok | {:error, atom()}
+  def check_peer(peer_id) do
+    GenServer.call(__MODULE__, {:check_peer, peer_id})
   end
 
   @doc """
-  Removes a peer from the rate limiter.
-  
-  ## Examples
-
-      iex> GossipNode.PeerRateLimiter.remove_peer(self())
-      :ok
+  Handles the check_peer call.
   """
-  @spec remove_peer(peer_id()) :: :ok | {:error, atom()}
-  def remove_peer(peer) do
-    GenServer.call(__MODULE__, {:remove_peer, peer})
-  end
+  @spec handle_call({:check_peer, peer_id()}, _from, state()) :: {:reply, :ok | {:error, atom()}, state()} | {:noreply, state()}
+  def handle_call({:check_peer, peer_id}, _from, state) do
+    now = System.system_time(:second)
+    rate_limit = Map.get(state, peer_id, %{limit: 100, window: 60, count: 0, last_reset: now})
 
-  @doc """
-  Checks if a peer can send a message.
-  
-  ## Examples
-
-      iex> GossipNode.PeerRateLimiter.can_send?(self())
-      :ok
-  """
-  @spec can_send?(peer_id()) :: :ok | {:error, atom()}
-  def can_send?(peer) do
-    GenServer.call(__MODULE__, {:can_send, peer})
-  end
-
-  @doc """
-  Handles incoming messages.
-  """
-  @impl true
-  @spec handle_call({:add_peer, peer_id()}, from(), state()) :: {:reply, :ok | {:error, atom()}, state()} | {:noreply, state()}
-  @spec handle_call({:remove_peer, peer_id()}, from(), state()) :: {:reply, :ok | {:error, atom()}, state()} | {:noreply, state()}
-  @spec handle_call({:can_send, peer_id()}, from(), state()) :: {:reply, :ok | {:error, atom()}, state()} | {:noreply, state()}
-  def handle_call({:add_peer, peer}, _from, state) do
-    if Map.has_key?(state, peer) do
-      {:reply, {:error, :peer_already_exists}, state}
-    else
-      rate_limiter = :rate_limiter.new(10, 1)  # 10 messages per second
-      new_state = Map.put(state, peer, rate_limiter)
-      {:reply, :ok, new_state}
-    end
-  end
-
-  def handle_call({:remove_peer, peer}, _from, state) do
-    if Map.has_key?(state, peer) do
-      new_state = Map.delete(state, peer)
+    if now - rate_limit.last_reset > rate_limit.window do
+      new_rate_limit = %{rate_limit | count: 1, last_reset: now}
+      new_state = Map.put(state, peer_id, new_rate_limit)
       {:reply, :ok, new_state}
     else
-      {:reply, {:error, :peer_not_found}, state}
+      if rate_limit.count < rate_limit.limit do
+        new_rate_limit = %{rate_limit | count: rate_limit.count + 1}
+        new_state = Map.put(state, peer_id, new_rate_limit)
+        {:reply, :ok, new_state}
+      else
+        {:reply, {:error, :rate_limit_exceeded}, state}
+      end
     end
   end
 
-  def handle_call({:can_send, peer}, _from, state) do
-    case Map.get(state, peer) do
-      nil ->
-        {:reply, {:error, :peer_not_found}, state}
-      rate_limiter ->
-        case :rate_limiter.check(rate_limiter) do
-          :ok ->
-            new_rate_limiter = :rate_limiter.update(rate_limiter)
-            new_state = Map.put(state, peer, new_rate_limiter)
-            {:reply, :ok, new_state}
-          :error ->
-            {:reply, {:error, :rate_limit_exceeded}, state}
-        end
+  @doc """
+  Handles the default call.
+  """
+  @spec handle_call(term(), _from, state()) :: {:noreply, state()}
+  def handle_call(_msg, _from, state), do: {:noreply, state}
+end
+
+defmodule GossipNode.SeenCache do
+  @moduledoc """
+  The GossipNode SeenCache module.
+  Implements a bounded, time-expiring cache for message de-duplication.
+  """
+  use GenServer
+
+  @type tx_hash :: binary()
+  @type timestamp :: non_neg_integer()
+  @type cache_entry :: %{
+          required(:hash) => tx_hash(),
+          required(:timestamp) => timestamp()
+        }
+
+  @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
+  def start_link(_args) do
+    GenServer.start_link(__MODULE__, %{}, name: __MODULE__)
+  end
+
+  @doc """
+  Checks if a transaction hash has been seen recently.
+  
+  ## Examples
+
+      iex> GossipNode.SeenCache.check_tx("abc123")
+      :ok
+
+      iex> GossipNode.SeenCache.check_tx("abc123")
+      {:error, :duplicate_tx}
+  """
+  @spec check_tx(tx_hash()) :: :ok | {:error, atom()}
+  def check_tx(tx_hash) do
+    GenServer.call(__MODULE__, {:check_tx, tx_hash})
+  end
+
+  @doc """
+  Handles the check_tx call.
+  """
+  @spec handle_call({:check_tx, tx_hash()}, _from, state()) :: {:reply, :ok | {:error, atom()}, state()} | {:noreply, state()}
+  def handle_call({:check_tx, tx_hash}, _from, state) do
+    now = System.system_time(:second)
+    cache_entry = Map.get(state, tx_hash)
+
+    if is_nil(cache_entry) do
+      new_state = Map.put(state, tx_hash, %{hash: tx_hash, timestamp: now})
+      {:reply, :ok, new_state}
+    else
+      if now - cache_entry.timestamp > 3600 do
+        new_state = Map.delete(state, tx_hash)
+        {:reply, :ok, new_state}
+      else
+        {:reply, {:error, :duplicate_tx}, state}
+      end
     end
   end
+
+  @doc """
+  Handles the default call.
+  """
+  @spec handle_call(term(), _from, state()) :: {:noreply, state()}
+  def handle_call(_msg, _from, state), do: {:noreply, state}
 end
