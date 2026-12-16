@@ -293,238 +293,45 @@ defmodule GossipNode.Mempool do
     GenServer.call(__MODULE__, {:submit_tx, tx})
   end
 
-  @doc """
-  Retrieves a transaction from the mempool by its hash.
-  
-  ## Examples
-
-      iex> GossipNode.Mempool.get_tx("abc123")
-      {:ok, %{from: "alice", to: "bob", amount: 100}}
-  """
-  @spec get_tx(tx_hash()) :: {:ok, tx()} | {:error, atom()}
-  def get_tx(hash) do
-    GenServer.call(__MODULE__, {:get_tx, hash})
-  end
-
-  @doc """
-  Removes a transaction from the mempool by its hash.
-  
-  ## Examples
-
-      iex> GossipNode.Mempool.remove_tx("abc123")
-      :ok
-  """
-  @spec remove_tx(tx_hash()) :: :ok | {:error, atom()}
-  def remove_tx(hash) do
-    GenServer.call(__MODULE__, {:remove_tx, hash})
-  end
-
-  @doc """
-  Retrieves all transactions from the mempool.
-  
-  ## Examples
-
-      iex> GossipNode.Mempool.get_all_txs()
-      {:ok, [%{from: "alice", to: "bob", amount: 100}, %{from: "bob", to: "alice", amount: 50}]}
-  """
-  @spec get_all_txs() :: {:ok, list(tx())} | {:error, atom()}
-  def get_all_txs() do
-    GenServer.call(__MODULE__, :get_all_txs)
-  end
-
-  @doc """
-  Clears all transactions from the mempool.
-  
-  ## Examples
-
-      iex> GossipNode.Mempool.clear()
-      :ok
-  """
-  @spec clear() :: :ok | {:error, atom()}
-  def clear() do
-    GenServer.call(__MODULE__, :clear)
-  end
-
-  @doc """
-  Handles incoming messages to the mempool.
-  """
-  @spec handle_call({:submit_tx, tx()}, from(), state()) :: {:reply, {:ok, tx_hash()} | {:error, atom()}, state()} | {:noreply, state()}
-  @spec handle_call({:get_tx, tx_hash()}, from(), state()) :: {:reply, {:ok, tx()} | {:error, atom()}, state()} | {:noreply, state()}
-  @spec handle_call({:remove_tx, tx_hash()}, from(), state()) :: {:reply, :ok | {:error, atom()}, state()} | {:noreply, state()}
-  @spec handle_call(:get_all_txs, from(), state()) :: {:reply, {:ok, list(tx())} | {:error, atom()}, state()} | {:noreply, state()}
-  @spec handle_call(:clear, from(), state()) :: {:reply, :ok | {:error, atom()}, state()} | {:noreply, state()}
+  @impl true
+  @spec handle_call({:submit_tx, tx()}, _from, state()) :: {:reply, {:ok, tx_hash()} | {:error, atom()}, state()} | {:noreply, state()}
   def handle_call({:submit_tx, tx}, _from, state) do
     case Protocol.validate_tx_payload(tx) do
       :ok ->
-        hash = :crypto.hash(:sha256, :erlang.term_to_binary(tx))
-        new_state = MapSet.put(state, hash)
-        {:reply, {:ok, hash}, new_state}
+        hash = calculate_tx_hash(tx)
+        if MapSet.member?(state, hash) do
+          {:reply, {:error, :duplicate_transaction}, state}
+        else
+          new_state = MapSet.put(state, hash)
+          {:reply, {:ok, hash}, new_state}
+        end
       {:error, reason} ->
         {:reply, {:error, reason}, state}
     end
   end
 
-  def handle_call({:get_tx, hash}, _from, state) do
-    case MapSet.get(state, hash) do
-      true ->
-        {:reply, {:ok, hash}, state}
-      false ->
-        {:reply, {:error, :tx_not_found}, state}
-    end
+  @doc """
+  Calculates the SHA-256 hash of a transaction.
+  
+  ## Examples
+
+      iex> GossipNode.Mempool.calculate_tx_hash(%{from: "alice", to: "bob", amount: 100})
+      "abc123"
+  """
+  @spec calculate_tx_hash(tx()) :: tx_hash()
+  def calculate_tx_hash(tx) do
+    tx_string = Enum.join(Map.to_list(tx) |> Enum.sort(), "")
+    :crypto.hash(:sha256, tx_string)
   end
 
-  def handle_call({:remove_tx, hash}, _from, state) do
+  @impl true
+  @spec handle_info({:timeout, tx_hash()}, state()) :: {:noreply, state()}
+  def handle_info({:timeout, hash}, state) do
     new_state = MapSet.delete(state, hash)
-    {:reply, :ok, new_state}
+    {:noreply, new_state}
   end
-
-  def handle_call(:get_all_txs, _from, state) do
-    txs = MapSet.to_list(state)
-    {:reply, {:ok, txs}, state}
-  end
-
-  def handle_call(:clear, _from, _state) do
-    {:reply, :ok, MapSet.new()}
-  end
-
-  def handle_call(_request, _from, state), do: {:noreply, state}
-end
-
-defmodule GossipNode.Supervisor do
-  @moduledoc """
-  The GossipNode supervisor module.
-  Handles the supervision of all child processes with appropriate restart strategies.
-  """
-  use Supervisor
 
   @impl true
-  @spec init(term()) :: {:ok, {list(), term()}}
-  def init(_args) do
-    children = [
-      {GossipNode.PeerRegistry, []},
-      {GossipNode.Mempool, []},
-      {GossipNode.GossipServer, []},
-      {GossipNode.PeerDiscovery, []},
-      {GossipNode.PeerConnectionManager, []},
-      {GossipNode.PeerSampling, []},
-      {GossipNode.AntiEntropy, []},
-      {GossipNode.PeerScoring, []}
-    ]
-
-    opts = [
-      strategy: :one_for_one,
-      intensity: 1,
-      period: 5,
-      restart: :transient
-    ]
-
-    Supervisor.init(children, opts)
-  end
-end
-
-defmodule GossipNode.DynamicSupervisor do
-  @moduledoc """
-  The GossipNode dynamic supervisor module.
-  Handles the dynamic supervision of child processes with appropriate restart strategies.
-  """
-  use DynamicSupervisor
-
-  @impl true
-  @spec init(term()) :: {:ok, {list(), term()}}
-  def init(_args) do
-    opts = [
-      name: __MODULE__,
-      strategy: :one_for_one,
-      intensity: 1,
-      period: 5,
-      restart: :temporary
-    ]
-
-    DynamicSupervisor.init(opts)
-  end
-
-  @doc """
-  Starts a child process with the given module and arguments.
-  
-  ## Examples
-
-      iex> GossipNode.DynamicSupervisor.start_child(GossipNode.PeerConnection, ["127.0.0.1", 8080])
-      {:ok, #PID<0.123.0>}
-  """
-  @spec start_child(module(), list()) :: {:ok, pid()} | {:error, term()}
-  def start_child(module, args) do
-    DynamicSupervisor.start_child(__MODULE__, {module, args})
-  end
-
-  @doc """
-  Terminates a child process with the given pid.
-  
-  ## Examples
-
-      iex> GossipNode.DynamicSupervisor.terminate_child(#PID<0.123.0>)
-      :ok
-  """
-  @spec terminate_child(pid()) :: :ok | {:error, term()}
-  def terminate_child(pid) do
-    DynamicSupervisor.terminate_child(__MODULE__, pid)
-  end
-
-  @doc """
-  Terminates all child processes.
-  
-  ## Examples
-
-      iex> GossipNode.DynamicSupervisor.terminate_all_children()
-      :ok
-  """
-  @spec terminate_all_children() :: :ok | {:error, term()}
-  def terminate_all_children() do
-    DynamicSupervisor.terminate_all_children(__MODULE__)
-  end
-end
-
-defmodule GossipNode.GracefulShutdown do
-  @moduledoc """
-  The GossipNode graceful shutdown module.
-  Handles the graceful shutdown of the GossipNode application.
-  """
-  use GenServer
-
-  @impl true
-  @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
-  def start_link(_args) do
-    GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
-  end
-
-  @doc """
-  Initiates the graceful shutdown of the GossipNode application.
-  
-  ## Examples
-
-      iex> GossipNode.GracefulShutdown.shutdown()
-      :ok
-  """
-  @spec shutdown() :: :ok | {:error, term()}
-  def shutdown() do
-    GenServer.call(__MODULE__, :shutdown)
-  end
-
-  @doc """
-  Handles incoming messages to the graceful shutdown process.
-  """
-  @spec handle_call(:shutdown, from(), state()) :: {:reply, :ok, state()} | {:noreply, state()}
-  def handle_call(:shutdown, _from, state) do
-    :ok = Supervisor.terminate_child(GossipNode.Supervisor, GossipNode.PeerRegistry)
-    :ok = Supervisor.terminate_child(GossipNode.Supervisor, GossipNode.Mempool)
-    :ok = Supervisor.terminate_child(GossipNode.Supervisor, GossipNode.GossipServer)
-    :ok = Supervisor.terminate_child(GossipNode.Supervisor, GossipNode.PeerDiscovery)
-    :ok = Supervisor.terminate_child(GossipNode.Supervisor, GossipNode.PeerConnectionManager)
-    :ok = Supervisor.terminate_child(GossipNode.Supervisor, GossipNode.PeerSampling)
-    :ok = Supervisor.terminate_child(GossipNode.Supervisor, GossipNode.AntiEntropy)
-    :ok = Supervisor.terminate_child(GossipNode.Supervisor, GossipNode.PeerScoring)
-
-    {:reply, :ok, state}
-  end
-
-  def handle_call(_request, _from, state), do: {:noreply, state}
+  @spec handle_info(_msg, state()) :: {:noreply, state()}
+  def handle_info(_msg, state), do: {:noreply, state}
 end
