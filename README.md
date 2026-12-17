@@ -204,47 +204,48 @@ Unit tests and structural validation scripts are available for key backend compo
 
 ## Automation & AI Agent Pipeline
 
-Magnum Opus uses a multi-provider AI agent pipeline to automate code updates and improvements. The pipeline includes:
+The repository incorporates an autonomous maintenance pipeline powered by several modular agent drivers, coordinated through `agent_common.py` and GitHub Actions (`.github/workflows/daily_agent.yml`):
 
-- **Primary OpenAI Agent (`ai_agent.py`)**
-- **Cloudflare Workers AI Provider (`ai_agent_cloudflare.py`)**
-- **GitHub Models Provider (`ai_agent_github_models.py`)**
-- **Groq Provider (`ai_agent_groq.py`)**
-- **Mistral AI Provider (`ai_agent_mistral.py`)**
-- **OpenRouter Provider (`ai_agent_openrouter.py`)**
+- `agent_common.py`: Common shared utilities for parsing model responses, tracking file update cadence, git commit construction, and validation execution.
+- `ai_agent.py`: Default agent runner utilizing OpenAI API endpoints.
+- `ai_agent_github_models.py`: GitHub Models provider implementation.
+- `ai_agent_groq.py`: Groq acceleration provider implementation.
+- `ai_agent_mistral.py`: Mistral AI API provider implementation.
+- `ai_agent_cloudflare.py`: Cloudflare Workers AI provider implementation.
+- `ai_agent_openrouter.py`: OpenRouter multi-model router pipeline.
+- `.coauthors.tmp`: Temporary co-author trailer metadata used during git commit creation.
 
-The agents work collaboratively to analyze code, suggest improvements, and apply changes. The `agent_common.py` library provides shared utilities for the agent pipeline.
+Every agent cycle selects the least recently updated file, executes structured prompt synthesis, applies the changes, and verifies repository syntax using `validate_files.py` prior to committing.
 
 ---
 
 ## Project Documents
 
-- [License](LICENSE)
-- [Contributing Guidelines](CONTRIBUTING.md)
-- [Contributor License Agreement](CLA.md)
-- [Security Policy](SECURITY.md)
-- [Terms of Service](TERMS.md)
-- [Code of Conduct](CODE_OF_CONDUCT.md)
+Please review our project governance, legal, and operational documents:
+
+- [LICENSE](LICENSE) - MIT Open Source License
+- [CONTRIBUTING.md](CONTRIBUTING.md) - Contribution guidelines, code style, and PR process
+- [CLA.md](CLA.md) - Contributor License Agreement
+- [SECURITY.md](SECURITY.md) - Security disclosure policy and non-production warnings
+- [TERMS.md](TERMS.md) - Terms of Service, disclaimer of financial advice, and liability limits
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) - Standards for our collaborative community
 
 ---
 
 ## Known Limitations & Roadmap
 
-### Known Limitations
+### Current Limitations
+- **Simulation Focus:** On-chain program interactions and smart contract deployments are simulated in the web dashboard rather than bound to a live testnet or mainnet RPC node.
+- **In-Memory Volatility:** In-memory order books (`CryptoEngine.cpp`) and mock transaction stores reset when host processes terminate.
+- **Zero Live Audits:** None of the cryptographic primitives or smart contract vaults have undergone third-party auditing.
 
-- **Security:** The project has not undergone formal security audits. Use at your own risk.
-- **Performance:** Some components are optimized for demonstration purposes rather than production performance.
-- **Features:** Additional features and integrations are planned but not yet implemented.
-
-### Roadmap
-
-- **Additional Smart Contracts:** Expand the Solidity suite with more DeFi and NFT functionalities.
-- **Performance Optimization:** Further optimize the C++ and Rust components for production use.
-- **Security Audits:** Conduct formal security audits for critical components.
-- **More AI Providers:** Integrate additional AI providers into the agent pipeline.
+### Planned Roadmap (Future Work)
+- Integration of end-to-end integration tests connecting `server.go` to `GossipNode.ex`.
+- Extended automated unit tests for `CryptoEngine.cpp` and `TransactionProcessor.cs`.
+- Direct RPC provider hooks for frontend Web3 wallet connectivity (e.g. MetaMask, Phantom).
 
 ---
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the terms of the [MIT License](LICENSE).
