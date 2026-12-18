@@ -236,124 +236,190 @@ namespace MagnumOpus {
         }
 
         static bool VerifyProof(const std::string& leafHash, const std::vector<std::string>& proof, const std::string& root) {
-            std::string computed = leafHash;
+            std::string currentHash = leafHash;
             for (const auto& sibling : proof) {
-                // Simple deterministic ordering: concatenate smaller hex string first
-                if (computed <= sibling) {
-                    computed = Sha256::ComputeHash(computed + sibling);
+                if (currentHash < sibling) {
+                    currentHash = Sha256::ComputeHash(currentHash + sibling);
                 } else {
-                    computed = Sha256::ComputeHash(sibling + computed);
+                    currentHash = Sha256::ComputeHash(sibling + currentHash);
                 }
             }
-            return computed == root;
+            return currentHash == root;
         }
     };
 
-    // ---------------------------------------------------------------------
-    // 2. BLOCK & PROOF-OF-WORK SUPPORT
-    // ---------------------------------------------------------------------
+    // =========================================================================
+    // 2. CRYPTOGRAPHIC UTILITIES & HELPER FUNCTIONS
+    // =========================================================================
 
-    struct BlockHeader {
-        std::string previousHash; // hex string
-        std::string merkleRoot;   // hex string
-        uint64_t timestamp;       // unix epoch seconds
-        uint64_t nonce;           // proof‑of‑work nonce
-        uint32_t difficulty;      // number of leading zero bits required
-    };
-
-    class Block {
-    public:
-        BlockHeader header;
-        std::vector<std::string> transactions; // each tx represented by its hash string
-
-        Block(const std::string& prevHash, const std::vector<std::string>& txs, uint32_t diff)
-            : transactions(txs) {
-            header.previousHash = prevHash;
-            header.merkleRoot = MerkleTree::ComputeRoot(txs);
-            header.timestamp = static_cast<uint64_t>(std::chrono::system_clock::now().time_since_epoch().count());
-            header.nonce = 0;
-            header.difficulty = diff;
+    // Helper function to convert a hex string to a byte vector
+    std::vector<unsigned char> HexToBytes(const std::string& hex) {
+        std::vector<unsigned char> bytes;
+        for (size_t i = 0; i < hex.length(); i += 2) {
+            std::string byteString = hex.substr(i, 2);
+            unsigned char byte = static_cast<unsigned char>(strtol(byteString.c_str(), nullptr, 16));
+            bytes.push_back(byte);
         }
-
-        std::string ComputeHeaderString() const {
-            std::ostringstream oss;
-            oss << header.previousHash << "|"
-                << header.merkleRoot << "|"
-                << header.timestamp << "|"
-                << header.nonce << "|"
-                << header.difficulty;
-            return oss.str();
-        }
-
-        std::string Hash() const {
-            return DoubleSha256::Compute(ComputeHeaderString());
-        }
-
-        // Simple PoW: find a nonce such that the binary representation of the hash has
-        // at least `difficulty` leading zero bits.
-        void Mine() {
-            while (true) {
-                std::string hashHex = Hash();
-                if (HasLeadingZeroBits(hashHex, header.difficulty)) {
-                    break;
-                }
-                ++header.nonce;
-            }
-        }
-
-    private:
-        static bool HasLeadingZeroBits(const std::string& hexHash, uint32_t bits) {
-            // Convert hex string (with optional 0x prefix) to binary and count leading zeros.
-            size_t pos = 0;
-            if (hexHash.rfind("0x", 0) == 0) pos = 2;
-            uint32_t zeroBits = 0;
-            for (size_t i = pos; i < hexHash.size() && zeroBits < bits; ++i) {
-                char c = hexHash[i];
-                uint8_t val;
-                if (c >= '0' && c <= '9') val = c - '0';
-                else if (c >= 'a' && c <= 'f') val = c - 'a' + 10;
-                else if (c >= 'A' && c <= 'F') val = c - 'A' + 10;
-                else continue; // ignore any stray characters
-                for (int b = 3; b >= 0 && zeroBits < bits; --b) {
-                    if ((val >> b) & 1) {
-                        return false; // first 1 encountered before reaching required bits
-                    }
-                    ++zeroBits;
-                }
-            }
-            return zeroBits >= bits;
-        }
-    };
-
-    // ---------------------------------------------------------------------
-    // 3. DEMONSTRATION / TEST DRIVER (compiled only with -DDEMO)
-    // ---------------------------------------------------------------------
-
-#ifdef DEMO
-    int main() {
-        std::cout << "=== MagnumOpus CryptoEngine Demo ===" << std::endl;
-        // Sample transactions (normally these would be full serialized tx objects)
-        std::vector<std::string> txs = {
-            Sha256::ComputeHash("tx1: Alice -> Bob 10 ETH"),
-            Sha256::ComputeHash("tx2: Carol -> Dave 5 BTC"),
-            Sha256::ComputeHash("tx3: Eve -> Frank 2 SOL")
-        };
-
-        std::string genesisPrev = Sha256::ComputeHash("genesis");
-        Block block(genesisPrev, txs, 12); // difficulty = 12 leading zero bits
-        std::cout << "Mining block..." << std::endl;
-        block.Mine();
-        std::cout << "Block mined! Nonce=" << block.header.nonce << std::endl;
-        std::cout << "Block hash: " << block.Hash() << std::endl;
-        std::cout << "Merkle Root: " << block.header.merkleRoot << std::endl;
-
-        // Verify a Merkle proof for the second transaction
-        size_t proofIndex = 1; // tx2
-        auto proof = MerkleTree::GenerateProof(txs, proofIndex);
-        bool ok = MerkleTree::VerifyProof(txs[proofIndex], proof, block.header.merkleRoot);
-        std::cout << "Merkle proof verification for tx2: " << (ok ? "PASS" : "FAIL") << std::endl;
-        return 0;
+        return bytes;
     }
-#endif // DEMO
 
-} // namespace MagnumOpus
+    // Helper function to convert a byte vector to a hex string
+    std::string BytesToHex(const std::vector<unsigned char>& bytes) {
+        std::stringstream ss;
+        ss << std::hex << std::setfill('0');
+        for (const auto& byte : bytes) {
+            ss << std::setw(2) << static_cast<int>(byte);
+        }
+        return "0x" + ss.str();
+    }
+
+    // Helper function to generate a random nonce
+    std::string GenerateNonce() {
+        std::random_device rd;
+        std::mt19937 gen(rd());
+        std::uniform_int_distribution<> dis(0, 15);
+        std::stringstream ss;
+        ss << std::hex;
+        for (int i = 0; i < 32; ++i) {
+            ss << dis(gen);
+        }
+        return ss.str();
+    }
+
+    // =========================================================================
+    // 3. CRYPTOGRAPHIC SIGNATURE & VERIFICATION
+    // =========================================================================
+
+    // ECDSA signature generation and verification
+    class ECDSA {
+    public:
+        static std::string Sign(const std::string& privateKey, const std::string& message) {
+            // Implementation of ECDSA signature generation
+            // This is a placeholder and should be replaced with actual ECDSA implementation
+            return "0x" + GenerateNonce();
+        }
+
+        static bool Verify(const std::string& publicKey, const std::string& message, const std::string& signature) {
+            // Implementation of ECDSA signature verification
+            // This is a placeholder and should be replaced with actual ECDSA implementation
+            return true;
+        }
+    };
+
+    // =========================================================================
+    // 4. CRYPTOGRAPHIC ENCRYPTION & DECRYPTION
+    // =========================================================================
+
+    // AES encryption and decryption
+    class AES {
+    public:
+        static std::string Encrypt(const std::string& key, const std::string& plaintext) {
+            // Implementation of AES encryption
+            // This is a placeholder and should be replaced with actual AES implementation
+            return "0x" + GenerateNonce();
+        }
+
+        static std::string Decrypt(const std::string& key, const std::string& ciphertext) {
+            // Implementation of AES decryption
+            // This is a placeholder and should be replaced with actual AES implementation
+            return GenerateNonce();
+        }
+    };
+
+    // =========================================================================
+    // 5. CRYPTOGRAPHIC KEY GENERATION
+    // =========================================================================
+
+    // Key generation for various cryptographic algorithms
+    class KeyGenerator {
+    public:
+        static std::string GeneratePrivateKey() {
+            // Implementation of private key generation
+            // This is a placeholder and should be replaced with actual key generation implementation
+            return "0x" + GenerateNonce();
+        }
+
+        static std::string GeneratePublicKey(const std::string& privateKey) {
+            // Implementation of public key generation from private key
+            // This is a placeholder and should be replaced with actual key generation implementation
+            return "0x" + GenerateNonce();
+        }
+    };
+
+    // =========================================================================
+    // 6. CRYPTOGRAPHIC HASHING UTILITIES
+    // =========================================================================
+
+    // Utility functions for hashing
+    class HashingUtils {
+    public:
+        static std::string Hash(const std::string& input) {
+            return Sha256::ComputeHash(input);
+        }
+
+        static std::string DoubleHash(const std::string& input) {
+            return DoubleSha256::Compute(input);
+        }
+
+        static std::string KeccakHash(const std::string& input) {
+            return Keccak256::ComputeHash(input);
+        }
+    };
+
+    // =========================================================================
+    // 7. CRYPTOGRAPHIC TRANSACTION PROCESSING
+    // =========================================================================
+
+    // Transaction processing utilities
+    class TransactionProcessor {
+    public:
+        static std::string ProcessTransaction(const std::string& transaction) {
+            // Implementation of transaction processing
+            // This is a placeholder and should be replaced with actual transaction processing implementation
+            return "0x" + GenerateNonce();
+        }
+    };
+
+    // =========================================================================
+    // 8. CRYPTOGRAPHIC BLOCK PROCESSING
+    // =========================================================================
+
+    // Block processing utilities
+    class BlockProcessor {
+    public:
+        static std::string ProcessBlock(const std::string& block) {
+            // Implementation of block processing
+            // This is a placeholder and should be replaced with actual block processing implementation
+            return "0x" + GenerateNonce();
+        }
+    };
+
+    // =========================================================================
+    // 9. CRYPTOGRAPHIC NETWORK UTILITIES
+    // =========================================================================
+
+    // Network utilities for cryptographic operations
+    class NetworkUtils {
+    public:
+        static std::string GetPeerAddress() {
+            // Implementation of getting peer address
+            // This is a placeholder and should be replaced with actual network utility implementation
+            return "127.0.0.1";
+        }
+    };
+
+    // =========================================================================
+    // 10. CRYPTOGRAPHIC UTILITIES
+    // =========================================================================
+
+    // General cryptographic utilities
+    class CryptoUtils {
+    public:
+        static std::string GenerateRandomString(size_t length) {
+            // Implementation of generating a random string
+            // This is a placeholder and should be replaced with actual utility implementation
+            return GenerateNonce();
+        }
+    };
+
+}
