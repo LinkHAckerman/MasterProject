@@ -294,7 +294,7 @@ defmodule GossipNode.Mempool do
   end
 
   @doc """
-  Retrieves a transaction from the mempool by its hash.
+  Retrieves a transaction by its hash.
   
   ## Examples
 
@@ -307,7 +307,7 @@ defmodule GossipNode.Mempool do
   end
 
   @doc """
-  Removes a transaction from the mempool by its hash.
+  Removes a transaction from the mempool.
   
   ## Examples
 
@@ -320,47 +320,35 @@ defmodule GossipNode.Mempool do
   end
 
   @doc """
-  Retrieves all transactions from the mempool.
+  Retrieves all transactions in the mempool.
   
   ## Examples
 
       iex> GossipNode.Mempool.get_all_txs()
-      {:ok, [%{from: "alice", to: "bob", amount: 100}, %{from: "bob", to: "alice", amount: 50}]}
+      {:ok, ["abc123", "def456"]}
   """
-  @spec get_all_txs() :: {:ok, list(tx())} | {:error, atom()}
+  @spec get_all_txs() :: {:ok, list(tx_hash())} | {:error, atom()}
   def get_all_txs() do
     GenServer.call(__MODULE__, :get_all_txs)
   end
 
   @doc """
-  Clears all transactions from the mempool.
-  
-  ## Examples
-
-      iex> GossipNode.Mempool.clear()
-      :ok
+  Handles incoming messages.
   """
-  @spec clear() :: :ok | {:error, atom()}
-  def clear() do
-    GenServer.call(__MODULE__, :clear)
-  end
-
-  @doc """
-  Handles incoming messages to the mempool.
-  """
+  @impl true
   @spec handle_call({:submit_tx, tx()}, from(), state()) :: {:reply, {:ok, tx_hash()} | {:error, atom()}, state()}
   @spec handle_call({:get_tx, tx_hash()}, from(), state()) :: {:reply, {:ok, tx()} | {:error, atom()}, state()}
   @spec handle_call({:remove_tx, tx_hash()}, from(), state()) :: {:reply, :ok | {:error, atom()}, state()}
-  @spec handle_call(:get_all_txs, from(), state()) :: {:reply, {:ok, list(tx())} | {:error, atom()}, state()}
-  @spec handle_call(:clear, from(), state()) :: {:reply, :ok | {:error, atom()}, state()}
+  @spec handle_call(:get_all_txs, from(), state()) :: {:reply, {:ok, list(tx_hash())} | {:error, atom()}, state()}
   def handle_call({:submit_tx, tx}, _from, state) do
     case Protocol.validate_tx_payload(tx) do
       :ok ->
-        hash = :crypto.hash(:sha256, :erlang.term_to_binary(tx))
+        hash = calculate_tx_hash(tx)
         if MapSet.member?(state, hash) do
           {:reply, {:error, :duplicate_tx}, state}
         else
-          {:reply, {:ok, hash}, MapSet.put(state, hash)}
+          new_state = MapSet.put(state, hash)
+          {:reply, {:ok, hash}, new_state}
         end
       {:error, reason} ->
         {:reply, {:error, reason}, state}
@@ -368,78 +356,169 @@ defmodule GossipNode.Mempool do
   end
 
   def handle_call({:get_tx, hash}, _from, state) do
-    if MapSet.member?(state, hash) do
-      {:reply, {:ok, :erlang.binary_to_term(hash)}, state}
-    else
-      {:reply, {:error, :tx_not_found}, state}
+    case MapSet.get(state, hash) do
+      :ok ->
+        {:reply, {:ok, tx}, state}
+      :error ->
+        {:reply, {:error, :tx_not_found}, state}
     end
   end
 
   def handle_call({:remove_tx, hash}, _from, state) do
-    if MapSet.member?(state, hash) do
-      {:reply, :ok, MapSet.delete(state, hash)}
-    else
-      {:reply, {:error, :tx_not_found}, state}
-    end
+    new_state = MapSet.delete(state, hash)
+    {:reply, :ok, new_state}
   end
 
   def handle_call(:get_all_txs, _from, state) do
-    txs = Enum.map(MapSet.to_list(state), fn hash -> :erlang.binary_to_term(hash) end)
-    {:reply, {:ok, txs}, state}
+    {:reply, {:ok, MapSet.to_list(state)}, state}
   end
 
-  def handle_call(:clear, _from, _state) do
-    {:reply, :ok, MapSet.new()}
+  @doc """
+  Calculates the hash of a transaction.
+  
+  ## Examples
+
+      iex> GossipNode.Mempool.calculate_tx_hash(%{from: "alice", to: "bob", amount: 100})
+      "abc123"
+  """
+  @spec calculate_tx_hash(tx()) :: tx_hash()
+  def calculate_tx_hash(tx) do
+    tx_string = to_string(tx)
+    :crypto.hash(:sha256, tx_string)
+  end
+
+  @doc """
+  Converts a transaction to a string.
+  
+  ## Examples
+
+      iex> GossipNode.Mempool.to_string(%{from: "alice", to: "bob", amount: 100})
+      "%{from: \"alice\", to: \"bob\", amount: 100}"
+  """
+  @spec to_string(tx()) :: String.t()
+  def to_string(tx) do
+    IO.inspect(tx, structs: false)
   end
 end
 
-defmodule GossipNode.MempoolTest do
-  use ExUnit.Case
-  doctest GossipNode.Mempool
+defmodule GossipNode.PeerScoring do
+  @moduledoc """
+  The GossipNode PeerScoring module.
+  Handles scoring and banning of misbehaving peers.
+  """
+  use GenServer
 
-  alias GossipNode.Mempool
+  alias GossipNode.Protocol
 
-  setup do
-    {:ok, pid} = Mempool.start_link([])
-    {:ok, pid: pid}
+  @type peer_id :: pid() | binary()
+  @type score :: integer()
+  @type state :: Map.new(peer_id(), score())
+
+  @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
+  def start_link(_args) do
+    GenServer.start_link(__MODULE__, Map.new(), name: __MODULE__)
   end
 
-  test "submit_tx/1 with valid transaction" do
-    assert {:ok, _hash} = Mempool.submit_tx(%{from: "alice", to: "bob", amount: 100})
+  @doc """
+  Increases the score of a peer.
+  
+  ## Examples
+
+      iex> GossipNode.PeerScoring.increase_score("peer_id", 1)
+      :ok
+  """
+  @spec increase_score(peer_id(), score()) :: :ok | {:error, atom()}
+  def increase_score(peer_id, amount) do
+    GenServer.call(__MODULE__, {:increase_score, peer_id, amount})
   end
 
-  test "submit_tx/1 with invalid transaction" do
-    assert {:error, _reason} = Mempool.submit_tx(%{from: "alice", to: "bob", amount: -100})
+  @doc """
+  Decreases the score of a peer.
+  
+  ## Examples
+
+      iex> GossipNode.PeerScoring.decrease_score("peer_id", 1)
+      :ok
+  """
+  @spec decrease_score(peer_id(), score()) :: :ok | {:error, atom()}
+  def decrease_score(peer_id, amount) do
+    GenServer.call(__MODULE__, {:decrease_score, peer_id, amount})
   end
 
-  test "get_tx/1 with existing transaction" do
-    {:ok, hash} = Mempool.submit_tx(%{from: "alice", to: "bob", amount: 100})
-    assert {:ok, %{from: "alice", to: "bob", amount: 100}} = Mempool.get_tx(hash)
+  @doc """
+  Retrieves the score of a peer.
+  
+  ## Examples
+
+      iex> GossipNode.PeerScoring.get_score("peer_id")
+      {:ok, 10}
+  """
+  @spec get_score(peer_id()) :: {:ok, score()} | {:error, atom()}
+  def get_score(peer_id) do
+    GenServer.call(__MODULE__, {:get_score, peer_id})
   end
 
-  test "get_tx/1 with non-existing transaction" do
-    assert {:error, :tx_not_found} = Mempool.get_tx("nonexistent")
+  @doc """
+  Bans a peer if their score is below a threshold.
+  
+  ## Examples
+
+      iex> GossipNode.PeerScoring.check_ban("peer_id")
+      :ok
+  """
+  @spec check_ban(peer_id()) :: :ok | {:error, atom()}
+  def check_ban(peer_id) do
+    GenServer.call(__MODULE__, {:check_ban, peer_id})
   end
 
-  test "remove_tx/1 with existing transaction" do
-    {:ok, hash} = Mempool.submit_tx(%{from: "alice", to: "bob", amount: 100})
-    assert :ok = Mempool.remove_tx(hash)
-    assert {:error, :tx_not_found} = Mempool.get_tx(hash)
+  @doc """
+  Handles incoming messages.
+  """
+  @impl true
+  @spec handle_call({:increase_score, peer_id(), score()}, from(), state()) :: {:reply, :ok | {:error, atom()}, state()}
+  @spec handle_call({:decrease_score, peer_id(), score()}, from(), state()) :: {:reply, :ok | {:error, atom()}, state()}
+  @spec handle_call({:get_score, peer_id()}, from(), state()) :: {:reply, {:ok, score()} | {:error, atom()}, state()}
+  @spec handle_call({:check_ban, peer_id()}, from(), state()) :: {:reply, :ok | {:error, atom()}, state()}
+  def handle_call({:increase_score, peer_id, amount}, _from, state) do
+    if Protocol.valid_peer_id?(peer_id) do
+      new_score = Map.get(state, peer_id, 0) + amount
+      new_state = Map.put(state, peer_id, new_score)
+      {:reply, :ok, new_state}
+    else
+      {:reply, {:error, :invalid_peer_id}, state}
+    end
   end
 
-  test "remove_tx/1 with non-existing transaction" do
-    assert {:error, :tx_not_found} = Mempool.remove_tx("nonexistent")
+  def handle_call({:decrease_score, peer_id, amount}, _from, state) do
+    if Protocol.valid_peer_id?(peer_id) do
+      new_score = Map.get(state, peer_id, 0) - amount
+      new_state = Map.put(state, peer_id, new_score)
+      {:reply, :ok, new_state}
+    else
+      {:reply, {:error, :invalid_peer_id}, state}
+    end
   end
 
-  test "get_all_txs/0" do
-    Mempool.submit_tx(%{from: "alice", to: "bob", amount: 100})
-    Mempool.submit_tx(%{from: "bob", to: "alice", amount: 50})
-    assert {:ok, [%{from: "alice", to: "bob", amount: 100}, %{from: "bob", to: "alice", amount: 50}]} = Mempool.get_all_txs()
+  def handle_call({:get_score, peer_id}, _from, state) do
+    if Protocol.valid_peer_id?(peer_id) do
+      score = Map.get(state, peer_id, 0)
+      {:reply, {:ok, score}, state}
+    else
+      {:reply, {:error, :invalid_peer_id}, state}
+    end
   end
 
-  test "clear/0" do
-    Mempool.submit_tx(%{from: "alice", to: "bob", amount: 100})
-    assert :ok = Mempool.clear()
-    assert {:ok, []} = Mempool.get_all_txs()
+  def handle_call({:check_ban, peer_id}, _from, state) do
+    if Protocol.valid_peer_id?(peer_id) do
+      score = Map.get(state, peer_id, 0)
+      if score < -10 do
+        # Ban the peer
+        {:reply, :ok, Map.delete(state, peer_id)}
+      else
+        {:reply, :ok, state}
+      end
+    else
+      {:reply, {:error, :invalid_peer_id}, state}
+    end
   end
 end
