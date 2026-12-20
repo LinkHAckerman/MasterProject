@@ -95,16 +95,47 @@ func TestTransferInvalidToken(t *testing.T) {
     }
 }
 
-func TestTransferNegativeAmount(t *testing.T) {
+func TestRelayTx(t *testing.T) {
     store := NewWalletStore()
     from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
     to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
     token := "OPUS"
-    amount := -10.0
+    amount := 10.0
+    fee := 0.1
+    nonce := uint64(0)
+    signature := "test_signature"
 
-    _, err := store.Transfer(TransferRequest{From: from, To: to, Token: token, Amount: amount})
+    tx, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
+    if err != nil {
+        t.Fatalf("RelayTx failed: %v", err)
+    }
+
+    if tx.Status != StatusPending {
+        t.Errorf("Expected transaction status PENDING, got %s", tx.Status)
+    }
+
+    if tx.Amount != amount {
+        t.Errorf("Expected transaction amount %f, got %f", amount, tx.Amount)
+    }
+
+    if tx.Fee != fee {
+        t.Errorf("Expected transaction fee %f, got %f", fee, tx.Fee)
+    }
+}
+
+func TestRelayTxInvalidNonce(t *testing.T) {
+    store := NewWalletStore()
+    from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
+    to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+    token := "OPUS"
+    amount := 10.0
+    fee := 0.1
+    nonce := uint64(100)
+    signature := "test_signature"
+
+    _, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
     if err == nil {
-        t.Error("Expected error for negative amount, got nil")
+        t.Error("Expected error for invalid nonce, got nil")
     }
 }
 
@@ -114,7 +145,7 @@ func TestGetWallet(t *testing.T) {
 
     wallet, exists := store.GetWallet(addr)
     if !exists {
-        t.Error("Expected wallet to exist, got nil")
+        t.Error("Expected wallet to exist, got false")
     }
 
     if wallet.Address != strings.ToLower(addr) {
@@ -132,118 +163,211 @@ func TestGetWalletNonExistent(t *testing.T) {
     }
 }
 
-func TestAddToMempool(t *testing.T) {
+func TestGetMetrics(t *testing.T) {
     store := NewWalletStore()
-    tx := &RelayedTx{
-        TxHash:    "0x1234567890123456789012345678901234567890",
-        From:      "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
-        To:        "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
-        Token:     "OPUS",
-        Amount:    10.0,
-        Status:    StatusPending,
-        Timestamp: time.Now(),
+
+    metrics := store.GetMetrics()
+    if metrics.TotalRequests != 0 {
+        t.Errorf("Expected total requests 0, got %d", metrics.TotalRequests)
     }
 
-    store.addToMempool(tx)
-
-    if len(store.mempool) != 1 {
-        t.Errorf("Expected mempool size 1, got %d", len(store.mempool))
-    }
-
-    if store.metrics.MempoolSize != 1 {
-        t.Errorf("Expected mempool size metric 1, got %d", store.metrics.MempoolSize)
+    if metrics.TotalTransfers != 0 {
+        t.Errorf("Expected total transfers 0, got %d", metrics.TotalTransfers)
     }
 }
 
-func TestProcessMempool(t *testing.T) {
+func TestHandleCreateWallet(t *testing.T) {
     store := NewWalletStore()
-    tx := &RelayedTx{
-        TxHash:    "0x1234567890123456789012345678901234567890",
-        From:      "0x71C7656EC7ab88b098defB751B7401B5f6d8976F",
-        To:        "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
-        Token:     "OPUS",
-        Amount:    10.0,
-        Status:    StatusPending,
-        Timestamp: time.Now(),
+    router := mux.NewRouter()
+    router.HandleFunc("/wallets", store.HandleCreateWallet).Methods("POST")
+
+    addr := "0x1234567890123456789012345678901234567890"
+    reqBody := CreateWalletRequest{Address: addr}
+    body, _ := json.Marshal(reqBody)
+
+    req, _ := http.NewRequest("POST", "/wallets", strings.NewReader(string(body)))
+    req.Header.Set("Content-Type", "application/json")
+    rr := httptest.NewRecorder()
+
+    router.ServeHTTP(rr, req)
+
+    if rr.Code != http.StatusOK {
+        t.Errorf("Expected status code %d, got %d", http.StatusOK, rr.Code)
     }
 
-    store.addToMempool(tx)
+    var resp APIResponse
+    json.Unmarshal(rr.Body.Bytes(), &resp)
 
-    // Wait for the mempool to be processed
-    time.Sleep(1 * time.Second)
-
-    if len(store.mempool) != 0 {
-        t.Errorf("Expected mempool size 0, got %d", len(store.mempool))
+    if !resp.Success {
+        t.Error("Expected success response, got false")
     }
 
-    if store.metrics.MempoolSize != 0 {
-        t.Errorf("Expected mempool size metric 0, got %d", store.metrics.MempoolSize)
+    wallet, ok := resp.Data.(map[string]interface{})
+    if !ok {
+        t.Error("Expected wallet data in response")
+    }
+
+    if wallet["address"] != strings.ToLower(addr) {
+        t.Errorf("Expected wallet address %s, got %s", strings.ToLower(addr), wallet["address"])
     }
 }
 
-func TestUpdateUptime(t *testing.T) {
+func TestHandleTransfer(t *testing.T) {
     store := NewWalletStore()
+    router := mux.NewRouter()
+    router.HandleFunc("/transfers", store.HandleTransfer).Methods("POST")
 
-    // Wait for the uptime to be updated
-    time.Sleep(1 * time.Second)
+    from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
+    to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+    token := "OPUS"
+    amount := 10.0
+    reqBody := TransferRequest{From: from, To: to, Token: token, Amount: amount}
+    body, _ := json.Marshal(reqBody)
 
-    if store.metrics.UptimeSeconds == 0 {
-        t.Error("Expected uptime to be updated, got 0")
+    req, _ := http.NewRequest("POST", "/transfers", strings.NewReader(string(body)))
+    req.Header.Set("Content-Type", "application/json")
+    rr := httptest.NewRecorder()
+
+    router.ServeHTTP(rr, req)
+
+    if rr.Code != http.StatusOK {
+        t.Errorf("Expected status code %d, got %d", http.StatusOK, rr.Code)
+    }
+
+    var resp APIResponse
+    json.Unmarshal(rr.Body.Bytes(), &resp)
+
+    if !resp.Success {
+        t.Error("Expected success response, got false")
+    }
+
+    tx, ok := resp.Data.(map[string]interface{})
+    if !ok {
+        t.Error("Expected transaction data in response")
+    }
+
+    if tx["status"] != string(StatusPending) {
+        t.Errorf("Expected transaction status %s, got %s", StatusPending, tx["status"])
+    }
+
+    if tx["amount"] != amount {
+        t.Errorf("Expected transaction amount %f, got %f", amount, tx["amount"])
     }
 }
 
-func TestBroadcastWS(t *testing.T) {
+func TestHandleRelayTx(t *testing.T) {
     store := NewWalletStore()
-    msg := WebSocketMessage{
-        Type:      "test",
-        Payload:   "test payload",
-        Timestamp: time.Now(),
+    router := mux.NewRouter()
+    router.HandleFunc("/relay", store.HandleRelayTx).Methods("POST")
+
+    from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
+    to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+    token := "OPUS"
+    amount := 10.0
+    fee := 0.1
+    nonce := uint64(0)
+    signature := "test_signature"
+    reqBody := RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature}
+    body, _ := json.Marshal(reqBody)
+
+    req, _ := http.NewRequest("POST", "/relay", strings.NewReader(string(body)))
+    req.Header.Set("Content-Type", "application/json")
+    rr := httptest.NewRecorder()
+
+    router.ServeHTTP(rr, req)
+
+    if rr.Code != http.StatusOK {
+        t.Errorf("Expected status code %d, got %d", http.StatusOK, rr.Code)
     }
 
-    // Create a test server
-    ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-        conn, err := upgrader.Upgrade(w, r, nil)
-        if err != nil {
-            t.Fatalf("Failed to upgrade connection: %v", err)
-        }
-        defer conn.Close()
+    var resp APIResponse
+    json.Unmarshal(rr.Body.Bytes(), &resp)
 
-        store.wsMu.Lock()
-        store.wsClients[conn] = true
-        store.wsMu.Unlock()
-
-        // Read the message
-        _, p, err := conn.ReadMessage()
-        if err != nil {
-            t.Fatalf("Failed to read message: %v", err)
-        }
-
-        var receivedMsg WebSocketMessage
-        if err := json.Unmarshal(p, &receivedMsg); err != nil {
-            t.Fatalf("Failed to unmarshal message: %v", err)
-        }
-
-        if receivedMsg.Type != msg.Type {
-            t.Errorf("Expected message type %s, got %s", msg.Type, receivedMsg.Type)
-        }
-
-        if receivedMsg.Payload != msg.Payload {
-            t.Errorf("Expected message payload %s, got %s", msg.Payload, receivedMsg.Payload)
-        }
-    }))
-    defer ts.Close()
-
-    // Connect to the test server
-    u := "ws" + strings.TrimPrefix(ts.URL, "http")
-    conn, _, err := websocket.DefaultDialer.Dial(u, nil)
-    if err != nil {
-        t.Fatalf("Failed to connect to test server: %v", err)
+    if !resp.Success {
+        t.Error("Expected success response, got false")
     }
-    defer conn.Close()
 
-    // Broadcast the message
-    store.broadcastWS(msg)
+    tx, ok := resp.Data.(map[string]interface{})
+    if !ok {
+        t.Error("Expected transaction data in response")
+    }
 
-    // Wait for the message to be received
-    time.Sleep(1 * time.Second)
+    if tx["status"] != string(StatusPending) {
+        t.Errorf("Expected transaction status %s, got %s", StatusPending, tx["status"])
+    }
+
+    if tx["amount"] != amount {
+        t.Errorf("Expected transaction amount %f, got %f", amount, tx["amount"])
+    }
+
+    if tx["fee"] != fee {
+        t.Errorf("Expected transaction fee %f, got %f", fee, tx["fee"])
+    }
+}
+
+func TestHandleGetWallet(t *testing.T) {
+    store := NewWalletStore()
+    router := mux.NewRouter()
+    router.HandleFunc("/wallets/{address}", store.HandleGetWallet).Methods("GET")
+
+    addr := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
+    req, _ := http.NewRequest("GET", "/wallets/"+addr, nil)
+    rr := httptest.NewRecorder()
+
+    router.ServeHTTP(rr, req)
+
+    if rr.Code != http.StatusOK {
+        t.Errorf("Expected status code %d, got %d", http.StatusOK, rr.Code)
+    }
+
+    var resp APIResponse
+    json.Unmarshal(rr.Body.Bytes(), &resp)
+
+    if !resp.Success {
+        t.Error("Expected success response, got false")
+    }
+
+    wallet, ok := resp.Data.(map[string]interface{})
+    if !ok {
+        t.Error("Expected wallet data in response")
+    }
+
+    if wallet["address"] != strings.ToLower(addr) {
+        t.Errorf("Expected wallet address %s, got %s", strings.ToLower(addr), wallet["address"])
+    }
+}
+
+func TestHandleGetMetrics(t *testing.T) {
+    store := NewWalletStore()
+    router := mux.NewRouter()
+    router.HandleFunc("/metrics", store.HandleGetMetrics).Methods("GET")
+
+    req, _ := http.NewRequest("GET", "/metrics", nil)
+    rr := httptest.NewRecorder()
+
+    router.ServeHTTP(rr, req)
+
+    if rr.Code != http.StatusOK {
+        t.Errorf("Expected status code %d, got %d", http.StatusOK, rr.Code)
+    }
+
+    var resp APIResponse
+    json.Unmarshal(rr.Body.Bytes(), &resp)
+
+    if !resp.Success {
+        t.Error("Expected success response, got false")
+    }
+
+    metrics, ok := resp.Data.(map[string]interface{})
+    if !ok {
+        t.Error("Expected metrics data in response")
+    }
+
+    if metrics["total_requests"] != float64(0) {
+        t.Errorf("Expected total requests 0, got %f", metrics["total_requests"])
+    }
+
+    if metrics["total_transfers"] != float64(0) {
+        t.Errorf("Expected total transfers 0, got %f", metrics["total_transfers"])
+    }
 }

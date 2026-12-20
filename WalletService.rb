@@ -194,13 +194,13 @@ module MagnumOpus
                 when :solana
                   fetch_solana_native_balance(address)
                 else
-                  raise NotImplementedError, "Native balance not implemented for #{chain}"
+                  raise ConfigurationError, "Balance fetch not implemented for #{chain}"
                 end
       store_in_cache(cache_key, balance)
       balance
     end
 
-    # Retrieves the balance of a known ERC‑20 / SPL token for an address.
+    # Retrieves the token balance (raw units) and its USD value for a known token.
     def token_balance(address, chain, token_symbol)
       validate_address!(address, chain)
       chain_key = chain.to_sym
@@ -213,81 +213,77 @@ module MagnumOpus
       cached = fetch_from_cache(cache_key)
       return cached if cached
 
-      balance = case chain_key
-                when :ethereum, :bsc, :polygon, :arbitrum, :optimism, :avalanche
-                  fetch_evm_token_balance(address, token_info[:address], token_info[:decimals])
-                when :solana
-                  fetch_solana_token_balance(address, token_info[:address], token_info[:decimals])
-                else
-                  raise NotImplementedError, "Token balance not implemented for #{chain}"
-                end
-      store_in_cache(cache_key, balance)
-      balance
+      raw_balance = case chain_key
+                    when :ethereum, :bsc, :polygon, :arbitrum, :optimism, :avalanche
+                      fetch_evm_token_balance(address, chain_key, token_info[:address])
+                    when :solana
+                      fetch_solana_token_balance(address, token_info[:address])
+                    else
+                      raise ConfigurationError, "Token balance not implemented for #{chain}"
+                    end
+
+      decimals = token_info[:decimals]
+      human_balance = (BigDecimal(raw_balance) / (10 ** decimals))
+      usd_price = token_price(chain_key, token_symbol)
+      usd_value = (human_balance * usd_price).round(6)
+
+      result = { raw: raw_balance, human: human_balance.to_s('F'), usd: usd_value.to_s('F') }
+      store_in_cache(cache_key, result)
+      result
     end
 
-    # Clears the entire in‑memory cache. Useful for testing or manual invalidation.
-    def clear_cache!
-      synchronize { @cache.clear }
-    end
-
-    # ---------------------------------------------------------------------
-    # Internal helpers
-    # ---------------------------------------------------------------------
     private
 
-    # Simple in‑memory cache with TTL support.
-    def fetch_from_cache(key)
-      synchronize do
-        entry = @cache[key]
-        return nil unless entry
-        if Time.now - entry[:timestamp] <= @cache_ttl_sec
-          entry[:value]
-        else
-          @cache.delete(key)
-          nil
-        end
-      end
-    end
-
-    def store_in_cache(key, value)
-      synchronize do
-        @cache[key] = { value: value, timestamp: Time.now }
-      end
-    end
-
-    # Rate‑limit enforcement – simple sliding‑window counter.
-    def enforce_rate_limit!
-      now = Time.now
-      synchronize do
-        @request_timestamps.reject! { |t| now - t > 60 }
-        if @request_timestamps.size >= MAX_REQUESTS_PER_MIN
-          raise RateLimitError, "Exceeded #{MAX_REQUESTS_PER_MIN} requests per minute limit"
-        end
-        @request_timestamps << now
-      end
-    end
-
-    # Generic JSON fetch with timeout and error handling.
+    # ---------------------------------------------------------------------
+    # Helper: HTTP GET with JSON parsing and timeout handling.
+    # ---------------------------------------------------------------------
     def fetch_json(uri)
-      enforce_rate_limit!
+      uri = URI(uri) unless uri.is_a?(URI)
       http = Net::HTTP.new(uri.host, uri.port)
       http.use_ssl = (uri.scheme == 'https')
       http.read_timeout = DEFAULT_TIMEOUT_SEC
       request = Net::HTTP::Get.new(uri)
       response = http.request(request)
-      unless response.is_a?(Net::HTTPSuccess)
-        raise NetworkError, "HTTP #{response.code} #{response.message} for #{uri}"
-      end
+      raise NetworkError, "HTTP #{response.code}" unless response.is_a?(Net::HTTPSuccess)
       JSON.parse(response.body)
-    rescue *network_exceptions => e
-      raise NetworkError, "Failed to fetch #{uri}: #{e.class} #{e.message}"
+    rescue => e
+      raise NetworkError, e.message
     end
 
-    def network_exceptions
-      [Timeout::Error, Errno::ECONNREFUSED, Errno::ECONNRESET, SocketError]
+    # ---------------------------------------------------------------------
+    # Rate limiting – simple sliding‑window allowing MAX_REQUESTS_PER_MIN.
+    # ---------------------------------------------------------------------
+    def enforce_rate_limit!
+      now = Time.now
+      @request_timestamps.reject! { |t| now - t > 60 }
+      if @request_timestamps.size >= MAX_REQUESTS_PER_MIN
+        raise RateLimitError, "Exceeded #{MAX_REQUESTS_PER_MIN} requests per minute"
+      end
+      @request_timestamps << now
     end
 
+    # ---------------------------------------------------------------------
+    # Simple in‑memory cache with TTL.
+    # ---------------------------------------------------------------------
+    def fetch_from_cache(key)
+      entry = @cache[key]
+      return nil unless entry
+      value, timestamp = entry
+      if Time.now - timestamp < @cache_ttl_sec
+        value
+      else
+        @cache.delete(key)
+        nil
+      end
+    end
+
+    def store_in_cache(key, value)
+      @cache[key] = [value, Time.now]
+    end
+
+    # ---------------------------------------------------------------------
     # Fallback price handling.
+    # ---------------------------------------------------------------------
     def fallback_or_raise(key)
       if FALLBACK_RATES.key?(key)
         FALLBACK_RATES[key]
@@ -296,7 +292,9 @@ module MagnumOpus
       end
     end
 
-    # Basic address validation for EVM and Solana.
+    # ---------------------------------------------------------------------
+    # Basic address validation for EVM (hex) and Solana (base58‑like).
+    # ---------------------------------------------------------------------
     def validate_address!(address, chain)
       chain_key = chain.to_sym
       case chain_key
@@ -305,8 +303,8 @@ module MagnumOpus
           raise InvalidAddressError, "Invalid EVM address #{address} for #{chain}"
         end
       when :solana
-        # Solana addresses are base58, typically 32‑44 chars, no 0, O, I, l
-        unless address =~ /^[1-9A-HJ-NP-Za-km-z]{32,44}$/
+        # Solana addresses are typically 44‑character base58 strings.
+        unless address =~ /^[1-9A-HJ-NP-Za-km-z]{44,45}$/
           raise InvalidAddressError, "Invalid Solana address #{address}"
         end
       else
@@ -314,7 +312,9 @@ module MagnumOpus
       end
     end
 
-    # EVM native balance via explorer API (returns BigDecimal in native units).
+    # ---------------------------------------------------------------------
+    # EVM native balance via explorer API (returns balance in wei as string).
+    # ---------------------------------------------------------------------
     def fetch_evm_native_balance(address, chain_key)
       api = EVM_EXPLORER_APIS[chain_key]
       raise ConfigurationError, "Explorer API not configured for #{chain_key}" unless api
@@ -322,86 +322,98 @@ module MagnumOpus
       api_key = ENV[api[:key_env]]
       raise ConfigurationError, "Missing API key env #{api[:key_env]}" unless api_key
 
-      uri = URI(api[:base])
-      uri.query = URI.encode_www_form(
+      query = {
         module: 'account',
         action: 'balance',
         address: address,
         tag: 'latest',
         apikey: api_key
-      )
-
+      }
+      uri = URI(api[:base])
+      uri.query = URI.encode_www_form(query)
       json = fetch_json(uri)
       if json['status'] == '1' && json['result']
-        # Most EVM native tokens have 18 decimals; special‑case known exceptions if needed.
-        decimals = 18
         wei = BigDecimal(json['result'])
-        wei / (10 ** decimals)
+        # Convert wei to native token units (e.g., ETH) – 18 decimals for most EVM chains.
+        (wei / (10 ** 18)).round(6).to_s('F')
       else
-        raise NetworkError, "Explorer returned error for native balance: #{json['message']}"
+        raise OracleError, "Failed to fetch native balance: #{json['message']}"
       end
     end
 
-    # Solana native balance via RPC getBalance (lamports -> SOL).
+    # ---------------------------------------------------------------------
+    # Solana native balance via RPC getBalance (lamports).
+    # ---------------------------------------------------------------------
     def fetch_solana_native_balance(address)
-      rpc_uri = URI(CHAIN_METADATA[:solana][:rpc])
+      rpc_uri = CHAIN_METADATA[:solana][:rpc]
       payload = {
         jsonrpc: '2.0',
-        id: SecureRandom.hex(8),
+        id: 1,
         method: 'getBalance',
         params: [address]
       }
       response = post_json(rpc_uri, payload)
       if response['result'] && response['result']['value']
-        lamports = BigDecimal(response['result']['value'].to_s)
-        lamports / (10 ** 9) # Solana has 9 decimals
+        lamports = BigDecimal(response['result']['value'])
+        # 1 SOL = 1_000_000_000 lamports
+        (lamports / (10 ** 9)).round(6).to_s('F')
       else
-        raise NetworkError, "Solana RPC error: #{response['error'].inspect}"
+        raise OracleError, "Solana getBalance failed: #{response['error']&.dig('message')}"
       end
     end
 
-    # EVM token balance via explorer API tokenbalance endpoint.
-    def fetch_evm_token_balance(address, token_contract, decimals)
-      api = EVM_EXPLORER_APIS[chain_key_for_address(address)]
-      raise ConfigurationError, "Explorer API not configured for token balance" unless api
+    # ---------------------------------------------------------------------
+    # Helper for POST JSON (used by Solana RPC).
+    # ---------------------------------------------------------------------
+    def post_json(uri, payload)
+      uri = URI(uri) unless uri.is_a?(URI)
+      http = Net::HTTP.new(uri.host, uri.port)
+      http.use_ssl = (uri.scheme == 'https')
+      http.read_timeout = DEFAULT_TIMEOUT_SEC
+      request = Net::HTTP::Post.new(uri, 'Content-Type' => 'application/json')
+      request.body = payload.to_json
+      response = http.request(request)
+      raise NetworkError, "HTTP #{response.code}" unless response.is_a?(Net::HTTPSuccess)
+      JSON.parse(response.body)
+    rescue => e
+      raise NetworkError, e.message
+    end
 
+    # ---------------------------------------------------------------------
+    # EVM token balance via ERC20 `balanceOf` endpoint (uses Etherscan token API).
+    # ---------------------------------------------------------------------
+    def fetch_evm_token_balance(address, chain_key, token_contract)
+      api = EVM_EXPLORER_APIS[chain_key]
+      raise ConfigurationError, "Explorer API not configured for #{chain_key}" unless api
       api_key = ENV[api[:key_env]]
       raise ConfigurationError, "Missing API key env #{api[:key_env]}" unless api_key
 
-      uri = URI(api[:base])
-      uri.query = URI.encode_www_form(
+      query = {
         module: 'account',
         action: 'tokenbalance',
         contractaddress: token_contract,
         address: address,
         tag: 'latest',
         apikey: api_key
-      )
+      }
+      uri = URI(api[:base])
+      uri.query = URI.encode_www_form(query)
       json = fetch_json(uri)
       if json['status'] == '1' && json['result']
-        raw = BigDecimal(json['result'])
-        raw / (10 ** decimals)
+        json['result'] # raw token balance as string
       else
-        raise NetworkError, "Explorer tokenbalance error: #{json['message']}"
+        raise OracleError, "Failed to fetch token balance: #{json['message']}"
       end
     end
 
-    # Helper to infer chain key from address format – simplistic but works for demo.
-    def chain_key_for_address(address)
-      if address.start_with?('0x')
-        # Default to Ethereum; callers should pass explicit chain when ambiguous.
-        :ethereum
-      else
-        raise ConfigurationError, "Cannot infer chain from address #{address}"
-      end
-    end
-
-    # Solana SPL token balance via getTokenAccountsByOwner.
-    def fetch_solana_token_balance(owner_address, token_mint, decimals)
-      rpc_uri = URI(CHAIN_METADATA[:solana][:rpc])
+    # ---------------------------------------------------------------------
+    # Solana token balance via getTokenAccountsByOwner RPC.
+    # ---------------------------------------------------------------------
+    def fetch_solana_token_balance(owner_address, token_mint)
+      rpc_uri = CHAIN_METADATA[:solana][:rpc]
       payload = {
         jsonrpc: '2.0',
-        id: SecureRandom.hex(8),
+        id: 1,
         method: 'getTokenAccountsByOwner',
         params: [
           owner_address,
@@ -411,31 +423,12 @@ module MagnumOpus
       }
       response = post_json(rpc_uri, payload)
       if response['result'] && response['result']['value'] && !response['result']['value'].empty?
-        # Sum all token account balances (should usually be one).
-        total = response['result']['value'].reduce(BigDecimal('0')) do |sum, acct|
-          amount_str = acct.dig('account', 'data', 'parsed', 'info', 'tokenAmount', 'amount')
-          sum + BigDecimal(amount_str)
-        end
-        total / (10 ** decimals)
+        # Assume first account holds the balance we care about.
+        account_info = response['result']['value'].first['account']['data']['parsed']['info']
+        account_info['tokenAmount']['amount'] # raw amount as string
       else
-        BigDecimal('0')
+        '0'
       end
-    end
-
-    # Generic POST JSON helper.
-    def post_json(uri, payload)
-      http = Net::HTTP.new(uri.host, uri.port)
-      http.use_ssl = (uri.scheme == 'https')
-      http.read_timeout = DEFAULT_TIMEOUT_SEC
-      request = Net::HTTP::Post.new(uri.path, { 'Content-Type' => 'application/json' })
-      request.body = payload.to_json
-      response = http.request(request)
-      unless response.is_a?(Net::HTTPSuccess)
-        raise NetworkError, "HTTP #{response.code} #{response.message} for POST #{uri}"
-      end
-      JSON.parse(response.body)
-    rescue *network_exceptions => e
-      raise NetworkError, "POST request failed for #{uri}: #{e.class} #{e.message}"
     end
   end
 end
