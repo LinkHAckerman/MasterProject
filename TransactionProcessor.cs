@@ -243,9 +243,8 @@ namespace MagnumOpus.Backend.Core
         public decimal TotalFeesCollected { get; set; }
         public double AverageProcessingMs { get; set; }
         public long CurrentQueueSize { get; set; }
+        public long MaxQueueSize { get; set; }
         public DateTime LastProcessedTime { get; set; } = DateTime.UtcNow;
-        public TimeSpan ProcessingTime { get; set; }
-        public long TransactionsPerSecond { get; set; }
     }
 
     // ============================================================================
@@ -258,21 +257,163 @@ namespace MagnumOpus.Backend.Core
         private readonly ConcurrentDictionary<string, TransactionReceipt> _transactionReceipts;
         private readonly ILogger<TransactionProcessor> _logger;
         private readonly CancellationTokenSource _cts;
-        private readonly Task _processingTask;
         private readonly ProcessorMetrics _metrics;
         private readonly Stopwatch _processingStopwatch;
-        private readonly object _metricsLock = new object();
+        private readonly object _metricsLock;
+        private bool _disposed;
 
-        public TransactionProcessor(ILogger<TransactionProcessor>? logger = null)
+        public TransactionProcessor(ILogger<TransactionProcessor> logger = null)
         {
             _logger = logger ?? NullLogger<TransactionProcessor>.Instance;
-            _transactionChannel = Channel.CreateUnbounded<Transaction>(new UnboundedChannelOptions { SingleReader = true });
+            _transactionChannel = Channel.CreateUnbounded<Transaction>();
             _pendingTransactions = new ConcurrentDictionary<string, Transaction>();
             _transactionReceipts = new ConcurrentDictionary<string, TransactionReceipt>();
             _cts = new CancellationTokenSource();
             _metrics = new ProcessorMetrics();
-            _processingStopwatch = Stopwatch.StartNew();
-            _processingTask = Task.Run(ProcessTransactionsAsync);
+            _processingStopwatch = new Stopwatch();
+            _metricsLock = new object();
+
+            Task.Run(() => ProcessTransactionsAsync(_cts.Token));
+        }
+
+        public async Task EnqueueTransactionAsync(Transaction transaction, CancellationToken cancellationToken = default)
+        {
+            if (transaction == null) throw new ArgumentNullException(nameof(transaction));
+            if (!transaction.IsValid()) throw new ArgumentException("Invalid transaction", nameof(transaction));
+
+            if (_pendingTransactions.TryAdd(transaction.Id, transaction))
+            {
+                await _transactionChannel.Writer.WriteAsync(transaction, cancellationToken);
+                lock (_metricsLock)
+                {
+                    _metrics.TotalEnqueued++;
+                    _metrics.CurrentQueueSize = _transactionChannel.Reader.Count;
+                    if (_metrics.CurrentQueueSize > _metrics.MaxQueueSize)
+                    {
+                        _metrics.MaxQueueSize = _metrics.CurrentQueueSize;
+                    }
+                }
+                _logger.LogInformation("Transaction enqueued: {TransactionId}", transaction.Id);
+            }
+            else
+            {
+                _logger.LogWarning("Duplicate transaction rejected: {TransactionId}", transaction.Id);
+            }
+        }
+
+        private async Task ProcessTransactionsAsync(CancellationToken cancellationToken)
+        {
+            _logger.LogInformation("Transaction processor started");
+
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                try
+                {
+                    var transaction = await _transactionChannel.Reader.ReadAsync(cancellationToken);
+                    _processingStopwatch.Restart();
+
+                    try
+                    {
+                        _logger.LogInformation("Processing transaction: {TransactionId}", transaction.Id);
+                        transaction.UpdateStatus(TransactionStatus.Processing);
+
+                        // Simulate transaction processing
+                        await Task.Delay(100, cancellationToken);
+
+                        // Simulate success or failure
+                        var random = new Random();
+                        var success = random.Next(0, 10) < 9; // 90% success rate
+
+                        if (success)
+                        {
+                            transaction.UpdateStatus(TransactionStatus.Confirmed);
+                            transaction.GasUsed = random.Next(1000, 5000);
+                            transaction.FeePaid = transaction.Fee;
+                            transaction.BlockIndex = random.Next(1000, 10000);
+                            transaction.ReceiptId = Guid.NewGuid().ToString("N");
+
+                            var receipt = new TransactionReceipt
+                            {
+                                ReceiptId = transaction.ReceiptId,
+                                TransactionId = transaction.Id,
+                                TransactionHash = transaction.ComputeHash(),
+                                BlockIndex = transaction.BlockIndex,
+                                GasUsed = transaction.GasUsed,
+                                FeePaid = transaction.FeePaid,
+                                Status = transaction.Status,
+                                Timestamp = DateTime.UtcNow
+                            };
+
+                            _transactionReceipts.TryAdd(receipt.ReceiptId, receipt);
+                            _logger.LogInformation("Transaction confirmed: {TransactionId}", transaction.Id);
+                        }
+                        else
+                        {
+                            transaction.UpdateStatus(TransactionStatus.Failed, "Simulated processing failure");
+                            _logger.LogError("Transaction failed: {TransactionId}", transaction.Id);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        transaction.UpdateStatus(TransactionStatus.Failed, ex.Message);
+                        _logger.LogError(ex, "Error processing transaction: {TransactionId}", transaction.Id);
+                    }
+                    finally
+                    {
+                        _processingStopwatch.Stop();
+                        _pendingTransactions.TryRemove(transaction.Id, out _);
+
+                        lock (_metricsLock)
+                        {
+                            _metrics.TotalProcessed++;
+                            _metrics.CurrentQueueSize = _transactionChannel.Reader.Count;
+                            _metrics.LastProcessedTime = DateTime.UtcNow;
+
+                            if (transaction.Status == TransactionStatus.Confirmed)
+                            {
+                                _metrics.ConfirmedCount++;
+                                _metrics.TotalGasUsed += transaction.GasUsed;
+                                _metrics.TotalFeesCollected += transaction.FeePaid;
+                            }
+                            else if (transaction.Status == TransactionStatus.Failed)
+                            {
+                                _metrics.FailedCount++;
+                            }
+
+                            if (_metrics.TotalProcessed > 0)
+                            {
+                                _metrics.AverageProcessingMs = (_metrics.AverageProcessingMs * (_metrics.TotalProcessed - 1) + _processingStopwatch.ElapsedMilliseconds) / _metrics.TotalProcessed;
+                            }
+                        }
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    _logger.LogInformation("Transaction processing cancelled");
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogError(ex, "Error in transaction processing loop");
+                }
+            }
+
+            _logger.LogInformation("Transaction processor stopped");
+        }
+
+        public TransactionReceipt GetTransactionReceipt(string receiptId)
+        {
+            if (string.IsNullOrWhiteSpace(receiptId))
+            {
+                throw new ArgumentException("Receipt ID cannot be null or empty", nameof(receiptId));
+            }
+
+            if (_transactionReceipts.TryGetValue(receiptId, out var receipt))
+            {
+                return receipt;
+            }
+
+            throw new KeyNotFoundException("Transaction receipt not found");
         }
 
         public ProcessorMetrics GetMetrics()
@@ -289,143 +430,30 @@ namespace MagnumOpus.Backend.Core
                     TotalFeesCollected = _metrics.TotalFeesCollected,
                     AverageProcessingMs = _metrics.AverageProcessingMs,
                     CurrentQueueSize = _metrics.CurrentQueueSize,
-                    LastProcessedTime = _metrics.LastProcessedTime,
-                    ProcessingTime = _metrics.ProcessingTime,
-                    TransactionsPerSecond = _metrics.TransactionsPerSecond
+                    MaxQueueSize = _metrics.MaxQueueSize,
+                    LastProcessedTime = _metrics.LastProcessedTime
                 };
             }
         }
 
-        public async Task EnqueueTransactionAsync(Transaction transaction, CancellationToken cancellationToken = default)
-        {
-            if (transaction == null) throw new ArgumentNullException(nameof(transaction));
-            if (!transaction.IsValid()) throw new ArgumentException("Invalid transaction", nameof(transaction));
-
-            if (!_pendingTransactions.TryAdd(transaction.Id, transaction))
-            {
-                throw new InvalidOperationException("Transaction already exists");
-            }
-
-            await _transactionChannel.Writer.WriteAsync(transaction, cancellationToken);
-
-            lock (_metricsLock)
-            {
-                _metrics.TotalEnqueued++;
-                _metrics.CurrentQueueSize = _transactionChannel.Reader.Count;
-            }
-
-            _logger.LogInformation("Transaction enqueued: {TransactionId}", transaction.Id);
-        }
-
-        public Transaction? GetTransaction(string transactionId)
-        {
-            if (string.IsNullOrWhiteSpace(transactionId)) throw new ArgumentException("Invalid transaction ID", nameof(transactionId));
-
-            if (_pendingTransactions.TryGetValue(transactionId, out var transaction))
-            {
-                return transaction;
-            }
-
-            return null;
-        }
-
-        public TransactionReceipt? GetTransactionReceipt(string transactionId)
-        {
-            if (string.IsNullOrWhiteSpace(transactionId)) throw new ArgumentException("Invalid transaction ID", nameof(transactionId));
-
-            if (_transactionReceipts.TryGetValue(transactionId, out var receipt))
-            {
-                return receipt;
-            }
-
-            return null;
-        }
-
-        private async Task ProcessTransactionsAsync()
-        {
-            var reader = _transactionChannel.Reader;
-            var cancellationToken = _cts.Token;
-
-            while (await reader.WaitToReadAsync(cancellationToken))
-            {
-                if (reader.TryRead(out var transaction))
-                {
-                    try
-                    {
-                        var stopwatch = Stopwatch.StartNew();
-                        var receipt = await ProcessTransactionAsync(transaction, cancellationToken);
-                        stopwatch.Stop();
-
-                        _transactionReceipts.TryAdd(transaction.Id, receipt);
-
-                        lock (_metricsLock)
-                        {
-                            _metrics.TotalProcessed++;
-                            _metrics.TotalGasUsed += receipt.GasUsed;
-                            _metrics.TotalFeesCollected += receipt.FeePaid;
-                            _metrics.AverageProcessingMs = (_metrics.AverageProcessingMs * (_metrics.TotalProcessed - 1) + stopwatch.ElapsedMilliseconds) / _metrics.TotalProcessed;
-                            _metrics.CurrentQueueSize = _transactionChannel.Reader.Count;
-                            _metrics.LastProcessedTime = DateTime.UtcNow;
-                            _metrics.ProcessingTime = _processingStopwatch.Elapsed;
-                            _metrics.TransactionsPerSecond = (long)(_metrics.TotalProcessed / _metrics.ProcessingTime.TotalSeconds);
-                        }
-
-                        _logger.LogInformation("Transaction processed: {TransactionId} in {ElapsedMs}ms", transaction.Id, stopwatch.ElapsedMilliseconds);
-                    }
-                    catch (Exception ex)
-                    {
-                        _logger.LogError(ex, "Error processing transaction: {TransactionId}", transaction.Id);
-                        lock (_metricsLock)
-                        {
-                            _metrics.FailedCount++;
-                        }
-                    }
-                    finally
-                    {
-                        _pendingTransactions.TryRemove(transaction.Id, out _);
-                    }
-                }
-            }
-        }
-
-        private async Task<TransactionReceipt> ProcessTransactionAsync(Transaction transaction, CancellationToken cancellationToken)
-        {
-            // Simulate transaction processing
-            await Task.Delay(100, cancellationToken);
-
-            var receipt = new TransactionReceipt
-            {
-                ReceiptId = Guid.NewGuid().ToString("N"),
-                TransactionId = transaction.Id,
-                TransactionHash = transaction.ComputeHash(),
-                BlockIndex = 123456,
-                GasUsed = 21000,
-                FeePaid = transaction.Fee,
-                Status = TransactionStatus.Confirmed,
-                Timestamp = DateTime.UtcNow,
-                Logs = new List<string> { "Transaction processed successfully" }
-            };
-
-            transaction.Status = TransactionStatus.Confirmed;
-            transaction.GasUsed = receipt.GasUsed;
-            transaction.FeePaid = receipt.FeePaid;
-            transaction.BlockIndex = receipt.BlockIndex;
-            transaction.ReceiptId = receipt.ReceiptId;
-
-            lock (_metricsLock)
-            {
-                _metrics.ConfirmedCount++;
-            }
-
-            return receipt;
-        }
-
         public void Dispose()
         {
-            _cts.Cancel();
-            _processingTask.Wait();
-            _transactionChannel.Writer.Complete();
-            _cts.Dispose();
+            Dispose(true);
+            GC.SuppressFinalize(this);
+        }
+
+        private void Dispose(bool disposing)
+        {
+            if (!_disposed)
+            {
+                if (disposing)
+                {
+                    _cts.Cancel();
+                    _cts.Dispose();
+                    _transactionChannel.Writer.Complete();
+                }
+                _disposed = true;
+            }
         }
     }
 }
