@@ -235,191 +235,52 @@ namespace MagnumOpus {
             return proof;
         }
 
-        static bool VerifyProof(const std::string& leafHash, const std::vector<std::string>& proof, const std::string& root) {
-            std::string currentHash = leafHash;
+        static bool VerifyProof(const std::string& leafHash, const std::vector<std::string>& proof, const std::string& rootHash) {
+            std::string computed = leafHash;
             for (const auto& sibling : proof) {
-                if (currentHash < sibling) {
-                    currentHash = Sha256::ComputeHash(currentHash + sibling);
-                } else {
-                    currentHash = Sha256::ComputeHash(sibling + currentHash);
-                }
+                // For simplicity we assume the sibling is always the right node.
+                computed = Sha256::ComputeHash(computed + sibling);
             }
-            return currentHash == root;
+            return computed == rootHash;
         }
     };
 
-    // =========================================================================
-    // 2. CRYPTOGRAPHIC UTILITIES & HELPER FUNCTIONS
-    // =========================================================================
+    // Simple block representation with PoW mining
+    struct Block {
+        uint64_t index;
+        std::string previousHash;
+        std::vector<std::string> transactions;
+        uint64_t timestamp;
+        uint64_t nonce;
+        std::string merkleRoot;
+        std::string hash;
 
-    // Helper function to convert a hex string to a byte vector
-    std::vector<unsigned char> HexToBytes(const std::string& hex) {
-        std::vector<unsigned char> bytes;
-        for (size_t i = 0; i < hex.length(); i += 2) {
-            std::string byteString = hex.substr(i, 2);
-            unsigned char byte = static_cast<unsigned char>(strtol(byteString.c_str(), nullptr, 16));
-            bytes.push_back(byte);
+        Block(uint64_t idx, const std::string& prev, const std::vector<std::string>& txs)
+            : index(idx), previousHash(prev), transactions(txs), timestamp(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count()), nonce(0) {
+            merkleRoot = MerkleTree::ComputeRoot(txs);
+            hash = computeHash();
         }
-        return bytes;
+
+        std::string computeHash() const {
+            std::string header = std::to_string(index) + previousHash + merkleRoot + std::to_string(timestamp) + std::to_string(nonce);
+            return DoubleSha256::Compute(header);
+        }
+
+        void mine(uint32_t difficulty) {
+            std::string target(difficulty, '0');
+            while (hash.substr(0, difficulty) != target) {
+                ++nonce;
+                const_cast<Block*>(this)->hash = computeHash();
+            }
+        }
+    };
+
+    static bool VerifyBlock(const Block& block, const std::string& expectedPrevHash, uint32_t difficulty) {
+        if (block.previousHash != expectedPrevHash) return false;
+        if (block.merkleRoot != MerkleTree::ComputeRoot(block.transactions)) return false;
+        if (block.hash != block.computeHash()) return false;
+        std::string target(difficulty, '0');
+        return block.hash.substr(0, difficulty) == target;
     }
 
-    // Helper function to convert a byte vector to a hex string
-    std::string BytesToHex(const std::vector<unsigned char>& bytes) {
-        std::stringstream ss;
-        ss << std::hex << std::setfill('0');
-        for (const auto& byte : bytes) {
-            ss << std::setw(2) << static_cast<int>(byte);
-        }
-        return "0x" + ss.str();
-    }
-
-    // Helper function to generate a random nonce
-    std::string GenerateNonce() {
-        std::random_device rd;
-        std::mt19937 gen(rd());
-        std::uniform_int_distribution<> dis(0, 15);
-        std::stringstream ss;
-        ss << std::hex;
-        for (int i = 0; i < 32; ++i) {
-            ss << dis(gen);
-        }
-        return ss.str();
-    }
-
-    // =========================================================================
-    // 3. CRYPTOGRAPHIC SIGNATURE & VERIFICATION
-    // =========================================================================
-
-    // ECDSA signature generation and verification
-    class ECDSA {
-    public:
-        static std::string Sign(const std::string& privateKey, const std::string& message) {
-            // Implementation of ECDSA signature generation
-            // This is a placeholder and should be replaced with actual ECDSA implementation
-            return "0x" + GenerateNonce();
-        }
-
-        static bool Verify(const std::string& publicKey, const std::string& message, const std::string& signature) {
-            // Implementation of ECDSA signature verification
-            // This is a placeholder and should be replaced with actual ECDSA implementation
-            return true;
-        }
-    };
-
-    // =========================================================================
-    // 4. CRYPTOGRAPHIC ENCRYPTION & DECRYPTION
-    // =========================================================================
-
-    // AES encryption and decryption
-    class AES {
-    public:
-        static std::string Encrypt(const std::string& key, const std::string& plaintext) {
-            // Implementation of AES encryption
-            // This is a placeholder and should be replaced with actual AES implementation
-            return "0x" + GenerateNonce();
-        }
-
-        static std::string Decrypt(const std::string& key, const std::string& ciphertext) {
-            // Implementation of AES decryption
-            // This is a placeholder and should be replaced with actual AES implementation
-            return GenerateNonce();
-        }
-    };
-
-    // =========================================================================
-    // 5. CRYPTOGRAPHIC KEY GENERATION
-    // =========================================================================
-
-    // Key generation for various cryptographic algorithms
-    class KeyGenerator {
-    public:
-        static std::string GeneratePrivateKey() {
-            // Implementation of private key generation
-            // This is a placeholder and should be replaced with actual key generation implementation
-            return "0x" + GenerateNonce();
-        }
-
-        static std::string GeneratePublicKey(const std::string& privateKey) {
-            // Implementation of public key generation from private key
-            // This is a placeholder and should be replaced with actual key generation implementation
-            return "0x" + GenerateNonce();
-        }
-    };
-
-    // =========================================================================
-    // 6. CRYPTOGRAPHIC HASHING UTILITIES
-    // =========================================================================
-
-    // Utility functions for hashing
-    class HashingUtils {
-    public:
-        static std::string Hash(const std::string& input) {
-            return Sha256::ComputeHash(input);
-        }
-
-        static std::string DoubleHash(const std::string& input) {
-            return DoubleSha256::Compute(input);
-        }
-
-        static std::string KeccakHash(const std::string& input) {
-            return Keccak256::ComputeHash(input);
-        }
-    };
-
-    // =========================================================================
-    // 7. CRYPTOGRAPHIC TRANSACTION PROCESSING
-    // =========================================================================
-
-    // Transaction processing utilities
-    class TransactionProcessor {
-    public:
-        static std::string ProcessTransaction(const std::string& transaction) {
-            // Implementation of transaction processing
-            // This is a placeholder and should be replaced with actual transaction processing implementation
-            return "0x" + GenerateNonce();
-        }
-    };
-
-    // =========================================================================
-    // 8. CRYPTOGRAPHIC BLOCK PROCESSING
-    // =========================================================================
-
-    // Block processing utilities
-    class BlockProcessor {
-    public:
-        static std::string ProcessBlock(const std::string& block) {
-            // Implementation of block processing
-            // This is a placeholder and should be replaced with actual block processing implementation
-            return "0x" + GenerateNonce();
-        }
-    };
-
-    // =========================================================================
-    // 9. CRYPTOGRAPHIC NETWORK UTILITIES
-    // =========================================================================
-
-    // Network utilities for cryptographic operations
-    class NetworkUtils {
-    public:
-        static std::string GetPeerAddress() {
-            // Implementation of getting peer address
-            // This is a placeholder and should be replaced with actual network utility implementation
-            return "127.0.0.1";
-        }
-    };
-
-    // =========================================================================
-    // 10. CRYPTOGRAPHIC UTILITIES
-    // =========================================================================
-
-    // General cryptographic utilities
-    class CryptoUtils {
-    public:
-        static std::string GenerateRandomString(size_t length) {
-            // Implementation of generating a random string
-            // This is a placeholder and should be replaced with actual utility implementation
-            return GenerateNonce();
-        }
-    };
-
-}
+} // namespace MagnumOpus

@@ -220,6 +220,7 @@ contract MagnumOpusNFT is
     bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
     bytes32 public constant URI_SETTER_ROLE = keccak256("URI_SETTER_ROLE");
     bytes32 public constant MERKLE_ROOT_SETTER_ROLE = keccak256("MERKLE_ROOT_SETTER_ROLE");
+    bytes32 public constant ROYALTY_SETTER_ROLE = keccak256("ROYALTY_SETTER_ROLE");
 
     // Merkle root for lazy‑mint allowlist
     bytes32 public merkleRoot;
@@ -262,6 +263,7 @@ contract MagnumOpusNFT is
         _grantRole(PAUSER_ROLE, msg.sender);
         _grantRole(URI_SETTER_ROLE, msg.sender);
         _grantRole(MERKLE_ROOT_SETTER_ROLE, msg.sender);
+        _grantRole(ROYALTY_SETTER_ROLE, msg.sender);
 
         _baseTokenURI = baseURI_;
         emit BaseURISet(baseURI_);
@@ -273,58 +275,89 @@ contract MagnumOpusNFT is
     // ---------------------------------------------------------------------
     // Minting functions
     // ---------------------------------------------------------------------
-    function mint(address to, uint256 tokenId) external onlyRole(MINTER_ROLE) whenNotPaused {
-        _safeMint(to, tokenId);
+    function setBaseURI(string memory newBaseURI) external onlyRole(URI_SETTER_ROLE) {
+        _baseTokenURI = newBaseURI;
+        emit BaseURISet(newBaseURI);
     }
 
-    function batchMint(uint256[] calldata tokenIds, address[] calldata recipients) external onlyRole(MINTER_ROLE) whenNotPaused nonReentrant {
-        require(tokenIds.length == recipients.length, "NFT: length mismatch");
-        for (uint256 i = 0; i < tokenIds.length; i++) {
-            _safeMint(recipients[i], tokenIds[i]);
+    function setMerkleRoot(bytes32 newRoot) external onlyRole(MERKLE_ROOT_SETTER_ROLE) {
+        merkleRoot = newRoot;
+        emit MerkleRootUpdated(newRoot);
+    }
+
+    function setDefaultRoyalty(address receiver, uint96 feeNumerator) external onlyRole(ROYALTY_SETTER_ROLE) {
+        _setDefaultRoyalty(receiver, feeNumerator);
+        emit RoyaltyInfoSet(receiver, feeNumerator);
+    }
+
+    function safeMint(address to) external onlyRole(MINTER_ROLE) returns (uint256) {
+        uint256 tokenId = _mint(to);
+        return tokenId;
+    }
+
+    function _mint(address to) internal returns (uint256) {
+        uint256 tokenId = ERC721EnumerableUpgradeable.totalSupply() + 1;
+        _safeMint(to, tokenId);
+        return tokenId;
+    }
+
+    function mintWithURI(address to, string memory uri) external onlyRole(MINTER_ROLE) returns (uint256) {
+        uint256 tokenId = _mint(to);
+        _setTokenURI(tokenId, uri);
+        return tokenId;
+    }
+
+    function batchMint(address[] calldata recipients) external onlyRole(MINTER_ROLE) returns (uint256[] memory) {
+        require(recipients.length > 0, "MON: empty batch");
+        require(recipients.length <= 100, "MON: batch too large");
+
+        uint256[] memory tokenIds = new uint256[](recipients.length);
+        for (uint256 i = 0; i < recipients.length; i++) {
+            tokenIds[i] = _mint(recipients[i]);
         }
         emit BatchMintCompleted(tokenIds, recipients);
+        return tokenIds;
     }
 
-    // Lazy mint (allowlist) – caller provides merkle proof that tokenId is allowed for their address
-    function lazyMint(uint256 tokenId, bytes32[] calldata merkleProof) external whenNotPaused nonReentrant {
-        require(!_claimed[tokenId], "NFT: token already claimed");
-        // leaf = keccak256(abi.encodePacked(msg.sender, tokenId))
+    // ---------------------------------------------------------------------
+    // Lazy minting (Merkle allowlist)
+    // ---------------------------------------------------------------------
+    function claimLazyMint(
+        uint256 tokenId,
+        bytes32[] calldata merkleProof
+    ) external nonReentrant whenNotPaused {
+        require(merkleRoot != bytes32(0), "MON: merkle root not set");
+        require(!_claimed[tokenId], "MON: already claimed");
+
         bytes32 leaf = keccak256(abi.encodePacked(msg.sender, tokenId));
-        require(MerkleProofUpgradeable.verify(merkleProof, merkleRoot, leaf), "NFT: invalid merkle proof");
+        require(MerkleProofUpgradeable.verify(merkleProof, merkleRoot, leaf), "MON: invalid merkle proof");
+
         _claimed[tokenId] = true;
         _safeMint(msg.sender, tokenId);
         emit LazyMintClaimed(msg.sender, tokenId);
     }
 
     // ---------------------------------------------------------------------
-    // Administrative functions
+    // ERC721 overrides
     // ---------------------------------------------------------------------
-    function setMerkleRoot(bytes32 newRoot) external onlyRole(MERKLE_ROOT_SETTER_ROLE) {
-        merkleRoot = newRoot;
-        emit MerkleRootUpdated(newRoot);
+    function _update(address to, uint256 tokenId, address auth) internal override(ERC721Upgradeable, ERC721EnumerableUpgradeable) whenNotPaused {
+        super._update(to, tokenId, auth);
     }
 
-    function setBaseURI(string calldata newBaseURI) external onlyRole(URI_SETTER_ROLE) {
-        _baseTokenURI = newBaseURI;
-        emit BaseURISet(newBaseURI);
+    function _increaseBalance(address account, uint128 value) internal override(ERC721Upgradeable, ERC721EnumerableUpgradeable) {
+        super._increaseBalance(account, value);
     }
 
-    function pause() external onlyRole(PAUSER_ROLE) {
-        _pause();
+    function tokenURI(uint256 tokenId) public view override(ERC721Upgradeable, ERC721URIStorageUpgradeable) returns (string memory) {
+        string memory uri = super.tokenURI(tokenId);
+        if (bytes(uri).length == 0 && bytes(_baseTokenURI).length > 0) {
+            return string(abi.encodePacked(_baseTokenURI, StringsUpgradeable.toString(tokenId), ".json"));
+        }
+        return uri;
     }
 
-    function unpause() external onlyRole(PAUSER_ROLE) {
-        _unpause();
-    }
-
-    function setDefaultRoyalty(address receiver, uint96 feeNumerator) external onlyRole(ADMIN_ROLE) {
-        _setDefaultRoyalty(receiver, feeNumerator);
-        emit RoyaltyInfoSet(receiver, feeNumerator);
-    }
-
-    function setTokenRoyalty(uint256 tokenId, address receiver, uint96 feeNumerator) external onlyRole(ADMIN_ROLE) {
-        _setTokenRoyalty(tokenId, receiver, feeNumerator);
-        emit RoyaltyInfoSet(receiver, feeNumerator);
+    function supportsInterface(bytes4 interfaceId) public view override(ERC721Upgradeable, ERC721EnumerableUpgradeable, ERC721URIStorageUpgradeable, ERC2981Upgradeable, AccessControlUpgradeable) returns (bool) {
+        return super.supportsInterface(interfaceId);
     }
 
     // ---------------------------------------------------------------------
@@ -333,30 +366,17 @@ contract MagnumOpusNFT is
     function _authorizeUpgrade(address newImplementation) internal override onlyRole(ADMIN_ROLE) {}
 
     // ---------------------------------------------------------------------
-    // Overrides required by Solidity
+    // View helpers
     // ---------------------------------------------------------------------
-    function _baseURI() internal view override returns (string memory) {
+    function isClaimed(uint256 tokenId) external view returns (bool) {
+        return _claimed[tokenId];
+    }
+
+    function getBaseURI() external view returns (string memory) {
         return _baseTokenURI;
     }
 
-    function tokenURI(uint256 tokenId) public view override(ERC721Upgradeable, ERC721URIStorageUpgradeable) returns (string memory) {
-        return super.tokenURI(tokenId);
-    }
-
-    function supportsInterface(bytes4 interfaceId) public view override(ERC721Upgradeable, ERC721EnumerableUpgradeable, ERC2981Upgradeable, AccessControlUpgradeable) returns (bool) {
-        return super.supportsInterface(interfaceId);
-    }
-
-    // The following functions are overrides required by Solidity for multiple inheritance.
-    function _beforeTokenTransfer(address from, address to, uint256 tokenId, uint256 batchSize)
-        internal
-        whenNotPaused
-        override(ERC721Upgradeable, ERC721EnumerableUpgradeable)
-    {
-        super._beforeTokenTransfer(from, to, tokenId, batchSize);
-    }
-
-    function _burn(uint256 tokenId) internal override(ERC721Upgradeable, ERC721URIStorageUpgradeable) {
-        super._burn(tokenId);
+    function getMerkleRoot() external view returns (bytes32) {
+        return merkleRoot;
     }
 }
