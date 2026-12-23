@@ -284,261 +284,311 @@ end
 defmodule GossipNode.Mempool do
   @moduledoc """
   The GossipNode Mempool module.
-  Handles transaction validation, deduplication, and memory storage.
+  Handles transaction validation, deduplication, 
+  and rate limiting for incoming transactions.
   """
   use GenServer
-
-  alias GossipNode.Protocol
 
   @type tx_hash :: binary()
-  @type tx :: map()
-  @type state :: MapSet.t(tx_hash)
-
-  @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
-  def start_link(_args) do
-    GenServer.start_link(__MODULE__, MapSet.new(), name: __MODULE__)
-  end
-
-  @doc """
-  Submits a raw transaction to the mempool after verifying its payload structure.
-  
-  ## Examples
-
-      iex> GossipNode.Mempool.submit_tx(%{from: "alice", to: "bob", amount: 100})
-      {:ok, "abc123"}
-  """
-  @spec submit_tx(tx) :: {:ok, tx_hash} | {:error, atom()}
-  def submit_tx(tx) do
-    GenServer.call(__MODULE__, {:submit_tx, tx})
-  end
-
-  @doc """
-  Retrieves a transaction from the mempool by its hash.
-  
-  ## Examples
-
-      iex> GossipNode.Mempool.get_tx("abc123")
-      {:ok, %{from: "alice", to: "bob", amount: 100}}
-  """
-  @spec get_tx(tx_hash) :: {:ok, tx} | {:error, atom()}
-  def get_tx(tx_hash) do
-    GenServer.call(__MODULE__, {:get_tx, tx_hash})
-  end
-
-  @doc """
-  Retrieves all transactions from the mempool.
-  
-  ## Examples
-
-      iex> GossipNode.Mempool.get_all_txs()
-      {:ok, [%{from: "alice", to: "bob", amount: 100}, %{from: "bob", to: "alice", amount: 50}]}
-  """
-  @spec get_all_txs() :: {:ok, list(tx)} | {:error, atom()}
-  def get_all_txs() do
-    GenServer.call(__MODULE__, :get_all_txs)
-  end
-
-  @doc """
-  Retrieves the hashes of all transactions in the mempool.
-  
-  ## Examples
-
-      iex> GossipNode.Mempool.get_all_tx_hashes()
-      {:ok, ["abc123", "def456"]}
-  """
-  @spec get_all_tx_hashes() :: {:ok, list(tx_hash)} | {:error, atom()}
-  def get_all_tx_hashes() do
-    GenServer.call(__MODULE__, :get_all_tx_hashes)
-  end
-
-  @doc """
-  Removes a transaction from the mempool by its hash.
-  
-  ## Examples
-
-      iex> GossipNode.Mempool.remove_tx("abc123")
-      :ok
-  """
-  @spec remove_tx(tx_hash) :: :ok | {:error, atom()}
-  def remove_tx(tx_hash) do
-    GenServer.call(__MODULE__, {:remove_tx, tx_hash})
-  end
-
-  @doc """
-  Handles incoming messages to the mempool.
-  """
-  @impl true
-  @spec handle_call({:submit_tx, tx}, from, state) :: {:reply, {:ok, tx_hash}, state} | {:reply, {:error, atom()}, state}
-  def handle_call({:submit_tx, tx}, _from, state) do
-    case Protocol.validate_tx_payload(tx) do
-      :ok ->
-        tx_hash = :crypto.hash(:sha256, :erlang.term_to_binary(tx))
-        if MapSet.member?(state, tx_hash) do
-          {:reply, {:error, :duplicate_tx}, state}
-        else
-          new_state = MapSet.put(state, tx_hash)
-          {:reply, {:ok, tx_hash}, new_state}
-        end
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
-    end
-  end
-
-  @impl true
-  @spec handle_call({:get_tx, tx_hash}, from, state) :: {:reply, {:ok, tx}, state} | {:reply, {:error, atom()}, state}
-  def handle_call({:get_tx, tx_hash}, _from, state) do
-    if MapSet.member?(state, tx_hash) do
-      tx = :erlang.binary_to_term(tx_hash)
-      {:reply, {:ok, tx}, state}
-    else
-      {:reply, {:error, :tx_not_found}, state}
-    end
-  end
-
-  @impl true
-  @spec handle_call(:get_all_txs, from, state) :: {:reply, {:ok, list(tx)}, state}
-  def handle_call(:get_all_txs, _from, state) do
-    txs = Enum.map(MapSet.to_list(state), fn tx_hash -> :erlang.binary_to_term(tx_hash) end)
-    {:reply, {:ok, txs}, state}
-  end
-
-  @impl true
-  @spec handle_call(:get_all_tx_hashes, from, state) :: {:reply, {:ok, list(tx_hash)}, state}
-  def handle_call(:get_all_tx_hashes, _from, state) do
-    {:reply, {:ok, MapSet.to_list(state)}, state}
-  end
-
-  @impl true
-  @spec handle_call({:remove_tx, tx_hash}, from, state) :: {:reply, :ok, state} | {:reply, {:error, atom()}, state}
-  def handle_call({:remove_tx, tx_hash}, _from, state) do
-    if MapSet.member?(state, tx_hash) do
-      new_state = MapSet.delete(state, tx_hash)
-      {:reply, :ok, new_state}
-    else
-      {:reply, {:error, :tx_not_found}, state}
-    end
-  end
-end
-
-defmodule GossipNode.AntiEntropy do
-  @moduledoc """
-  The GossipNode AntiEntropy module.
-  Handles digest exchange and transaction reconciliation between peers.
-  """
-  use GenServer
-
-  alias GossipNode.Protocol
-  alias GossipNode.Mempool
-
+  @type timestamp :: non_neg_integer()
   @type peer_id :: pid() | binary()
-  @type tx_hash :: binary()
-  @type state :: MapSet.t(tx_hash)
 
-  @spec start_link(list()) :: {:ok, pid()} | {:error, term()}
-  def start_link(_args) do
-    GenServer.start_link(__MODULE__, MapSet.new(), name: __MODULE__)
-  end
+  @type tx_payload :: %{
+          required(:from) => binary(),
+          required(:to) => binary(),
+          required(:amount) => non_neg_integer(),
+          required(:nonce) => non_neg_integer(),
+          optional(:signature) => binary(),
+          optional(:data) => binary()
+        }
 
-  @doc """
-  Initiates a digest exchange with a peer.
-  
-  ## Examples
+  @type msg_tx :: %{
+          required(:type) => :tx,
+          required(:hash) => tx_hash(),
+          required(:tx) => tx_payload(),
+          required(:ttl) => pos_integer(),
+          optional(:sender) => peer_id()
+        }
 
-      iex> GossipNode.AntiEntropy.exchange_digest(self(), "peer_id")
-      :ok
-  """
-  @spec exchange_digest(peer_id, peer_id) :: :ok | {:error, atom()}
-  def exchange_digest(sender, peer) do
-    GenServer.call(__MODULE__, {:exchange_digest, sender, peer})
-  end
+  @type mempool_state :: %{
+          required(:transactions) => map(tx_hash(), msg_tx()),
+          required(:seen_cache) => map(tx_hash(), timestamp()),
+          required(:peer_rates) => map(peer_id(), {:ok, timestamp()} | {:error, timestamp()})
+        }
 
-  @doc """
-  Handles incoming messages to the anti-entropy module.
-  """
   @impl true
-  @spec handle_call({:exchange_digest, peer_id, peer_id}, from, state) :: {:reply, :ok, state} | {:reply, {:error, atom()}, state}
-  def handle_call({:exchange_digest, sender, peer}, _from, state) do
-    case Mempool.get_all_tx_hashes() do
-      {:ok, local_tx_hashes} ->
-        local_digest = %{type: :digest, sender: sender, tx_hashes: local_tx_hashes}
-        case Protocol.encode(local_digest) do
-          {:ok, encoded_digest} ->
-            case send_digest(peer, encoded_digest) do
-              {:ok, remote_digest} ->
-                case Protocol.decode(remote_digest) do
-                  {:ok, decoded_digest} ->
-                    case reconcile_txs(local_tx_hashes, decoded_digest.tx_hashes, peer) do
-                      {:ok, missing_tx_hashes} ->
-                        if not Enum.empty?(missing_tx_hashes) do
-                          request_txs(peer, missing_tx_hashes)
-                        end
-                        {:reply, :ok, state}
-                      {:error, reason} ->
-                        {:reply, {:error, reason}, state}
-                    end
-                  {:error, reason} ->
-                    {:reply, {:error, reason}, state}
-                end
+  @spec init(term()) :: {:ok, mempool_state()} | {:error, term()}
+  def init(_) do
+    {:ok, %{
+      transactions: %{
+      },
+      seen_cache: %{
+      },
+      peer_rates: %{
+      }
+    }}
+  end
+
+  @impl true
+  @spec handle_call({:add_tx, msg_tx(), peer_id()}, from(), mempool_state()) :: {:reply, {:ok, msg_tx()} | {:error, atom()}, mempool_state()} | {:noreply, mempool_state()}
+  def handle_call({:add_tx, msg, peer_id}, _from, state) do
+    case validate_msg(msg) do
+      {:ok, valid_msg} ->
+        case check_duplicate(valid_msg.hash, state) do
+          :ok ->
+            case check_rate_limit(peer_id, state) do
+              :ok ->
+                new_state = update_state(valid_msg, peer_id, state)
+                {:reply, {:ok, valid_msg}, new_state}
               {:error, reason} ->
                 {:reply, {:error, reason}, state}
             end
-          {:error, reason} ->
-            {:reply, {:error, reason}, state}
+          {:error, :duplicate} ->
+            {:reply, {:error, :duplicate}, state}
         end
       {:error, reason} ->
         {:reply, {:error, reason}, state}
     end
   end
 
-  @doc """
-  Sends a digest to a peer and receives their digest in response.
-  
-  ## Examples
-
-      iex> GossipNode.AntiEntropy.send_digest("peer_id", <<...>>)
-      {:ok, <<...>>}
-  """
-  @spec send_digest(peer_id, binary()) :: {:ok, binary()} | {:error, atom()}
-  def send_digest(peer, digest) do
-    # Implement the actual sending and receiving logic here
-    # This is a placeholder for the actual implementation
-    {:ok, digest}
-  end
-
-  @doc """
-  Reconciles local and remote transaction hashes to find missing transactions.
-  
-  ## Examples
-
-      iex> GossipNode.AntiEntropy.reconcile_txs(["abc123", "def456"], ["def456", "ghi789"])
-      {:ok, ["abc123"]}
-  """
-  @spec reconcile_txs(list(tx_hash), list(tx_hash)) :: {:ok, list(tx_hash)} | {:error, atom()}
-  def reconcile_txs(local_tx_hashes, remote_tx_hashes) do
-    local_set = MapSet.new(local_tx_hashes)
-    remote_set = MapSet.new(remote_tx_hashes)
-    missing_tx_hashes = MapSet.difference(local_set, remote_set)
-    {:ok, MapSet.to_list(missing_tx_hashes)}
-  end
-
-  @doc """
-  Requests missing transactions from a peer.
-  
-  ## Examples
-
-      iex> GossipNode.AntiEntropy.request_txs("peer_id", ["abc123", "def456"])
-      :ok
-  """
-  @spec request_txs(peer_id, list(tx_hash)) :: :ok | {:error, atom()}
-  def request_txs(peer, tx_hashes) do
-    request = %{type: :request, sender: self(), tx_hashes: tx_hashes}
-    case Protocol.encode(request) do
-      {:ok, encoded_request} ->
-        # Implement the actual sending logic here
-        # This is a placeholder for the actual implementation
-        :ok
-      {:error, reason} ->
-        {:error, reason}
+  @impl true
+  @spec handle_call({:get_tx, tx_hash()}, from(), mempool_state()) :: {:reply, {:ok, msg_tx()} | {:error, atom()}, mempool_state()} | {:noreply, mempool_state()}
+  def handle_call({:get_tx, hash}, _from, state) do
+    case Map.fetch(state.transactions, hash) do
+      {:ok, tx} ->
+        {:reply, {:ok, tx}, state}
+      :error ->
+        {:reply, {:error, :not_found}, state}
     end
+  end
+
+  @impl true
+  @spec handle_call({:remove_tx, tx_hash()}, from(), mempool_state()) :: {:reply, {:ok, msg_tx()} | {:error, atom()}, mempool_state()} | {:noreply, mempool_state()}
+  def handle_call({:remove_tx, hash}, _from, state) do
+    case Map.pop(state.transactions, hash) do
+      {:ok, tx, new_transactions} ->
+        new_state = Map.put(state, :transactions, new_transactions)
+        {:reply, {:ok, tx}, new_state}
+      :error ->
+        {:reply, {:error, :not_found}, state}
+    end
+  end
+
+  @impl true
+  @spec handle_call({:get_all_txs}, from(), mempool_state()) :: {:reply, {:ok, list(msg_tx())}, mempool_state()} | {:noreply, mempool_state()}
+  def handle_call({:get_all_txs}, _from, state) do
+    {:reply, {:ok, Map.values(state.transactions)}, state}
+  end
+
+  @impl true
+  @spec handle_info(:cleanup, mempool_state()) :: {:noreply, mempool_state()}
+  def handle_info(:cleanup, state) do
+    now = System.system_time(:second)
+    max_age = 3600 # 1 hour in seconds
+
+    new_seen_cache = Enum.reduce(state.seen_cache, %{}, fn {hash, timestamp}, acc ->
+      if timestamp >= now - max_age do
+        Map.put(acc, hash, timestamp)
+      else
+        acc
+      end
+    end)
+
+    new_state = Map.put(state, :seen_cache, new_seen_cache)
+    {:noreply, new_state}
+  end
+
+  @impl true
+  @spec handle_info(:rate_limit_cleanup, mempool_state()) :: {:noreply, mempool_state()}
+  def handle_info(:rate_limit_cleanup, state) do
+    now = System.system_time(:second)
+    rate_limit_window = 60 # 1 minute in seconds
+
+    new_peer_rates = Enum.reduce(state.peer_rates, %{}, fn {peer_id, {:ok, timestamp}}, acc ->
+      if timestamp >= now - rate_limit_window do
+        Map.put(acc, peer_id, {:ok, timestamp})
+      else
+        acc
+      end
+    end)
+
+    new_state = Map.put(state, :peer_rates, new_peer_rates)
+    {:noreply, new_state}
+  end
+
+  @doc """
+  Checks if a transaction is a duplicate.
+  
+  ## Examples
+
+      iex> GossipNode.Mempool.check_duplicate("abc123", state)
+      :ok
+
+      iex> GossipNode.Mempool.check_duplicate("abc123", state)
+      {:error, :duplicate}
+  """
+  @spec check_duplicate(tx_hash(), mempool_state()) :: :ok | {:error, :duplicate}
+  def check_duplicate(hash, state) do
+    if Map.has_key?(state.seen_cache, hash) do
+      {:error, :duplicate}
+    else
+      :ok
+    end
+  end
+
+  @doc """
+  Checks if a peer is rate limited.
+  
+  ## Examples
+
+      iex> GossipNode.Mempool.check_rate_limit("peer_id", state)
+      :ok
+
+      iex> GossipNode.Mempool.check_rate_limit("peer_id", state)
+      {:error, :rate_limited}
+  """
+  @spec check_rate_limit(peer_id(), mempool_state()) :: :ok | {:error, :rate_limited}
+  def check_rate_limit(peer_id, state) do
+    case Map.fetch(state.peer_rates, peer_id) do
+      {:ok, {:ok, timestamp}} ->
+        now = System.system_time(:second)
+        rate_limit_window = 60 # 1 minute in seconds
+        rate_limit_count = 10 # Max 10 transactions per minute
+
+        if timestamp >= now - rate_limit_window do
+          {:error, :rate_limited}
+        else
+          :ok
+        end
+      _ ->
+        :ok
+    end
+  end
+
+  @doc """
+  Updates the mempool state with a new transaction.
+  
+  ## Examples
+
+      iex> GossipNode.Mempool.update_state(msg, "peer_id", state)
+      new_state
+  """
+  @spec update_state(msg_tx(), peer_id(), mempool_state()) :: mempool_state()
+  def update_state(msg, peer_id, state) do
+    now = System.system_time(:second)
+
+    new_transactions = Map.put(state.transactions, msg.hash, msg)
+    new_seen_cache = Map.put(state.seen_cache, msg.hash, now)
+    new_peer_rates = Map.put(state.peer_rates, peer_id, {:ok, now})
+
+    %{
+      transactions: new_transactions,
+      seen_cache: new_seen_cache,
+      peer_rates: new_peer_rates
+    }
+  end
+
+  @doc """
+  Validates a gossip message.
+  
+  ## Examples
+
+      iex> GossipNode.Mempool.validate_msg(msg)
+      {:ok, msg}
+
+      iex> GossipNode.Mempool.validate_msg(msg)
+      {:error, :invalid_msg}
+  """
+  @spec validate_msg(term()) :: {:ok, msg_tx()} | {:error, atom()}
+  def validate_msg(msg) do
+    GossipNode.Protocol.validate_msg(msg)
+  end
+end
+
+defmodule GossipNode.GossipServer do
+  @moduledoc """
+  The GossipNode GossipServer module.
+  Handles incoming and outgoing gossip messages.
+  """
+  use GenServer
+
+  @type peer_id :: pid() | binary()
+
+  @impl true
+  @spec init(term()) :: {:ok, %{
+          required(:peers) => map(peer_id(), {:ok, timestamp()} | {:error, timestamp()})
+        }} | {:error, term()}
+  def init(_) do
+    {:ok, %{
+      peers: %{
+      }
+    }}
+  end
+
+  @impl true
+  @spec handle_call({:add_peer, peer_id()}, from(), %{
+          required(:peers) => map(peer_id(), {:ok, timestamp()} | {:error, timestamp()})
+        }) :: {:reply, {:ok, peer_id()} | {:error, atom()}, %{
+          required(:peers) => map(peer_id(), {:ok, timestamp()} | {:error, timestamp()})
+        }} | {:noreply, %{
+          required(:peers) => map(peer_id(), {:ok, timestamp()} | {:error, timestamp()})
+        }}
+  def handle_call({:add_peer, peer_id}, _from, state) do
+    now = System.system_time(:second)
+    new_peers = Map.put(state.peers, peer_id, {:ok, now})
+    new_state = Map.put(state, :peers, new_peers)
+    {:reply, {:ok, peer_id}, new_state}
+  end
+
+  @impl true
+  @spec handle_call({:remove_peer, peer_id()}, from(), %{
+          required(:peers) => map(peer_id(), {:ok, timestamp()} | {:error, timestamp()})
+        }) :: {:reply, {:ok, peer_id()} | {:error, atom()}, %{
+          required(:peers) => map(peer_id(), {:ok, timestamp()} | {:error, timestamp()})
+        }} | {:noreply, %{
+          required(:peers) => map(peer_id(), {:ok, timestamp()} | {:error, timestamp()})
+        }}
+  def handle_call({:remove_peer, peer_id}, _from, state) do
+    case Map.pop(state.peers, peer_id) do
+      {:ok, _, new_peers} ->
+        new_state = Map.put(state, :peers, new_peers)
+        {:reply, {:ok, peer_id}, new_state}
+      :error ->
+        {:reply, {:error, :not_found}, state}
+    end
+  end
+
+  @impl true
+  @spec handle_call({:get_peers}, from(), %{
+          required(:peers) => map(peer_id(), {:ok, timestamp()} | {:error, timestamp()})
+        }) :: {:reply, {:ok, list(peer_id())}, %{
+          required(:peers) => map(peer_id(), {:ok, timestamp()} | {:error, timestamp()})
+        }} | {:noreply, %{
+          required(:peers) => map(peer_id(), {:ok, timestamp()} | {:error, timestamp()})
+        }}
+  def handle_call({:get_peers}, _from, state) do
+    {:reply, {:ok, Map.keys(state.peers)}, state}
+  end
+
+  @impl true
+  @spec handle_info(:cleanup, %{
+          required(:peers) => map(peer_id(), {:ok, timestamp()} | {:error, timestamp()})
+        }) :: {:noreply, %{
+          required(:peers) => map(peer_id(), {:ok, timestamp()} | {:error, timestamp()})
+        }}
+  def handle_info(:cleanup, state) do
+    now = System.system_time(:second)
+    max_age = 3600 # 1 hour in seconds
+
+    new_peers = Enum.reduce(state.peers, %{}, fn {peer_id, {:ok, timestamp}}, acc ->
+      if timestamp >= now - max_age do
+        Map.put(acc, peer_id, {:ok, timestamp})
+      else
+        acc
+      end
+    end)
+
+    new_state = Map.put(state, :peers, new_peers)
+    {:noreply, new_state}
   end
 end

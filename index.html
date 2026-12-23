@@ -94,7 +94,7 @@
             <div class="card">
                 <div class="card-header">
                     <h2>
-                        <span>\ud83d\udcca Real-Time Multi-Asset &amp; Yield Analytics</span>
+                        <span>\ud83d\udcca Real-Time Multi-Asset&amp; Yield Analytics</span>
                     </h2>
                     <div class="card-actions">
                         <span class="card-badge">LIVE FEED</span>
@@ -176,14 +176,15 @@
                         </div>
                     </div>
 
-                    <button class="primary-btn" id="execute-swap-btn">Execute Swap</button>
+                    <button class="primary-btn" id="execute-swap-btn" disabled>Execute Swap</button>
+                    <div class="swap-confirmation" id="swap-confirmation" style="display: none;"><span>Swap executed successfully! Transaction ID: <span id="tx-id-display">0x1234567890abcdef</span></span></div>
                 </div>
             </div>
 
-            <!-- NFT Marketplace Integration -->
+            <!-- NFT Marketplace & Portfolio -->
             <div class="card margin-top">
                 <div class="card-header">
-                    <h2>\ud83c\udfb5 NFT Marketplace &amp; Portfolio</h2>
+                    <h2>\u2605 NFT Marketplace &amp; Portfolio</h2>
                     <span class="card-badge">CROSS-CHAIN</span>
                 </div>
                 <div class="nft-grid">
@@ -200,8 +201,35 @@
                             </div>
                         </div>
                     </div>
+                    <div class="nft-card">
+                        <div class="nft-image-container">
+                            <img src="https://via.placeholder.com/200" alt="NFT Artwork" class="nft-image"/>
+                        </div>
+                        <div class="nft-details">
+                            <span class="nft-name">DeFi Dominator #15</span>
+                            <span class="nft-collection">OPUS DeFi Collection</span>
+                            <div class="nft-price-row">
+                                <span class="nft-price">2.3 SOL</span>
+                                <span class="nft-usd-value">$3,105.00</span>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="nft-card">
+                        <div class="nft-image-container">
+                            <img src="https://via.placeholder.com/200" alt="NFT Artwork" class="nft-image"/>
+                        </div>
+                        <div class="nft-details">
+                            <span class="nft-name">Quantum Realms #88</span>
+                            <span class="nft-collection">OPUS Gaming Collection</span>
+                            <div class="nft-price-row">
+                                <span class="nft-price">0.75 ETH</span>
+                                <span class="nft-usd-value">$2,062.50</span>
+                            </div>
+                        </div>
+                    </div>
                     <!-- Additional NFT cards would be added here -->
                 </div>
+                <button class="outline-btn" id="view-marketplace-btn">View Full Marketplace</button>
             </div>
         </div>
 
@@ -213,57 +241,60 @@
                     <h2>\ud83d\udcb3 Wallet Balance</h2>
                     <span class="card-badge">MULTI-CHAIN</span>
                 </div>
-                <div class="wallet-balance">
-                    <div class="balance-summary">
-                        <span class="balance-label">Total Balance</span>
-                        <span class="balance-value" id="total-balance-val">$142,850.42</span>
+                <div class="wallet-summary">
+                    <div class="wallet-address">
+                        <span class="address-label">Address:</span>
+                        <span class="address-value" id="wallet-address">0x71a48c9f2b1d3e4a5b6c7d8e9f0a1b2c3d4e5f6a</span>
                     </div>
-                    <div class="token-list">
-                        <div class="token-row">
-                            <div class="token-icon">ETH</div>
-                            <div class="token-details">
-                                <span class="token-name">Ethereum</span>
-                                <span class="token-amount">14.852 ETH</span>
-                            </div>
-                            <div class="token-value">$51,842.12</div>
+                    <div class="chain-tags">
+                        <span class="chain-tag eth-tag" title="Ethereum">ETH</span>
+                        <span class="chain-tag sol-tag" title="Solana">SOL</span>
+                        <span class="chain-tag btc-tag" title="Bitcoin">BTC</span>
+                    </div>
+                    <div class="wallet-balances">
+                        <div class="balance-row">
+                            <span class="balance-label">ETH</span>
+                            <span class="balance-amount" id="eth-balance">14.852</span>
                         </div>
-                        <div class="token-row">
-                            <div class="token-icon">OPUS</div>
-                            <div class="token-details">
-                                <span class="token-name">Magnum Opus</span>
-                                <span class="token-amount">10,000.0 OPUS</span>
-                            </div>
-                            <div class="token-value">$425,000.00</div>
+                        <div class="divider">|</div>
+                        <div class="balance-row">
+                            <span class="balance-label">SOL</span>
+                            <span class="balance-amount" id="sol-balance">4,250.50</span>
                         </div>
-                        <!-- Additional token rows would be added here -->
+                        <div class="divider">|</div>
+                        <div class="balance-row">
+                            <span class="balance-label">BTC</span>
+                            <span class="balance-amount" id="btc-balance">0.314</span>
+                        </div>
                     </div>
                 </div>
             </div>
 
-            <!-- Transaction History -->
+            <!-- Recent Transaction Activity -->
             <div class="card margin-top">
                 <div class="card-header">
-                    <h2>\ud83d\udd04 Transaction History</h2>
+                    <h2>\ud83d\udcc8 Transaction Activity</h2>
                     <span class="card-badge">RECENT</span>
                 </div>
-                <div class="transaction-list">
-                    <div class="transaction-row">
-                        <div class="transaction-icon">\ud83d\udcb3</div>
-                        <div class="transaction-details">
-                            <span class="transaction-type">Swap</span>
-                            <span class="transaction-time">2 minutes ago</span>
-                        </div>
-                        <div class="transaction-amount">-1.0 ETH</div>
+                <div class="activity-feed" id="activity-feed">
+                    <div class="activity-item">
+                        <span class="activity-hash">0xabc123...<span class="activity-hash-suffix">def456</span></span>
+                        <span class="activity-desc">OPUS/ETH swap</span>
+                        <span class="activity-time">2m ago</span>
                     </div>
-                    <div class="transaction-row">
-                        <div class="transaction-icon">\ud83d\udcb3</div>
-                        <div class="transaction-details">
-                            <span class="transaction-type">Receive</span>
-                            <span class="transaction-time">15 minutes ago</span>
-                        </div>
-                        <div class="transaction-amount">+68.42 OPUS</div>
+                    <div class="activity-item">
+                        <span class="activity-hash">0x789def...<span class="activity-hash-suffix">321abc</span></span>
+                        <span class="activity-desc">USDT withdrawal</span>
+                        <span class="activity-time">15m ago</span>
+</div>
+                    <div class="activity-item">
+                        <span class="activity-hash">0x321abc...<span class="activity-hash-suffix">654def</span></span>
+                        <span class="activity-desc">Staking reward</span>
+                        <span class="activity-time">1h ago</span>
                     </div>
-                    <!-- Additional transaction rows would be added here -->
+                </div>
+                <div class="activity-footer">
+                    <button class="outline-btn sm" id="view-all-txs">View All</button>
                 </div>
             </div>
         </div>
@@ -272,39 +303,12 @@
     <!-- Footer -->
     <footer>
         <div class="footer-content">
-            <div class="footer-section">
-                <h3>\ud83d\udcbb Resources</h3>
-                <ul>
-                    <li><a href="#">Documentation</a></li>
-                    <li><a href="#">API Reference</a></li>
-                    <li><a href="#">GitHub</a></li>
-                </ul>
-            </div>
-            <div class="footer-section">
-                <h3>\ud83d\udcac Community</h3>
-                <ul>
-                    <li><a href="#">Discord</a></li>
-                    <li><a href="#">Twitter</a></li>
-                    <li><a href="#">Blog</a></li>
-                </ul>
-            </div>
-            <div class="footer-section">
-                <h3>\ud83d\udd17 Legal</h3>
-                <ul>
-                    <li><a href="#">Terms of Service</a></li>
-                    <li><a href="#">Privacy Policy</a></li>
-                </ul>
-            </div>
-        </div>
-        <div class="footer-bottom">
-            <span class="copyright">© 2023 Magnum Opus. All rights reserved.</span>
-            <span class="version">v4.2.0-ULTRA</span>
+            <p>Magnum Opus &copy; 2026 | Multi-Chain DeFi &amp; Web3 Nexus Engine</p>
+            <p>Version v4.2.0-ULTRA | Open Source Protocol</p>
         </div>
     </footer>
 
     <!-- Scripts -->
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
-    <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom"></script>
     <script src="app.js"></script>
 </body>
 </html>
