@@ -257,141 +257,208 @@ defmodule GossipNode.Protocol do
   def valid_peer_id?(pid) when is_pid(pid), do: true
   def valid_peer_id?(bin) when is_binary(bin) and byte_size(bin) > 0, do: true
   def valid_peer_id?(_), do: false
+end
+
+defmodule GossipNode.Metrics do
+  @moduledoc """
+  Telemetry module for tracking message statistics in the GossipNode system.
+  Provides counters for messages sent, received, and dropped, as well as a status
+  function for introspection.
+  """
+
+  use Agent
+
+  @type metrics :: %{
+    messages_sent: non_neg_integer(),
+    messages_received: non_neg_integer(),
+    messages_dropped: non_neg_integer(),
+    last_reset: timestamp()
+  }
 
   @doc """
-  Encodes a gossip message into binary payload.
+  Starts the metrics agent with initial values.
   """
-  @spec encode(gossip_message()) :: {:ok, binary()} | {:error, term()}
-  def encode(msg) do
-    case validate_msg(msg) do
-      {:ok, valid_msg} ->
-        try do
-          {:ok, :erlang.term_to_binary(valid_msg, [:compressed])}
-        rescue
-          _ -> {:error, :encoding_failed}
-        end
-      {:error, reason} -> {:error, reason}
-    end
+  @spec start_link() :: {:ok, pid()}
+  def start_link() do
+    Agent.start_link(fn -> %{
+      messages_sent: 0,
+      messages_received: 0,
+      messages_dropped: 0,
+      last_reset: System.system_time(:second)
+    } end, name: __MODULE__)
   end
 
   @doc """
-  Decodes binary payload into a validated gossip message.
+  Increments the messages sent counter.
   """
-  @spec decode(binary()) :: {:ok, gossip_message()} | {:error, term()}
-  def decode(binary) when is_binary(binary) do
-    try do
-      term = :erlang.binary_to_term(binary, [:safe])
-      validate_msg(term)
-    rescue
-      _ -> {:error, :corrupted_payload}
-    end
-  end
-
-  def decode(_), do: {:error, :invalid_binary_input}
-
-  @doc """
-  Validates and normalizes a transaction hash.
-  """
-  @spec normalize_tx_hash(binary()) :: {:ok, binary()} | {:error, atom()}
-  def normalize_tx_hash(hash) when is_binary(hash) and byte_size(hash) > 0 do
-    case :crypto.hash(:sha256, hash) do
-      {:ok, hashed} -> {:ok, Base.encode16(hashed)}
-      {:error, _} -> {:error, :hashing_failed}
-    end
+  @spec increment_sent() :: :ok
+  def increment_sent() do
+    Agent.update(__MODULE__, fn metrics ->
+      Map.update!(metrics, :messages_sent, &(&1 + 1))
+    end)
   end
 
   @doc """
-  Generates a unique message ID for tracking.
+  Increments the messages received counter.
   """
-  @spec generate_message_id() :: binary()
-  def generate_message_id() do
-    :crypto.strong_rand_bytes(16) |> Base.encode16()
+  @spec increment_received() :: :ok
+  def increment_received() do
+    Agent.update(__MODULE__, fn metrics ->
+      Map.update!(metrics, :messages_received, &(&1 + 1))
+    end)
   end
 
   @doc """
-  Validates message size constraints.
+  Increments the messages dropped counter.
   """
-  @spec validate_message_size(gossip_message()) :: :ok | {:error, atom()}
-  def validate_message_size(msg) do
-    binary = :erlang.term_to_binary(msg, [:compressed])
-    size = byte_size(binary)
+  @spec increment_dropped() :: :ok
+  def increment_dropped() do
+    Agent.update(__MODULE__, fn metrics ->
+      Map.update!(metrics, :messages_dropped, &(&1 + 1))
+    end)
+  end
 
-    if size > 1024 * 1024 do  # 1MB limit
-      {:error, :message_too_large}
-    else
-      :ok
-    end
+  @doc """
+  Returns the current metrics.
+  """
+  @spec status() :: metrics()
+  def status() do
+    Agent.get(__MODULE__, & &1)
+  end
+
+  @doc """
+  Resets all counters to zero and updates the last reset timestamp.
+  """
+  @spec reset() :: :ok
+  def reset() do
+    Agent.update(__MODULE__, fn _ -> %{
+      messages_sent: 0,
+      messages_received: 0,
+      messages_dropped: 0,
+      last_reset: System.system_time(:second)
+    } end)
   end
 end
 
-defmodule GossipNode.Application do
+defmodule GossipNode do
   @moduledoc """
-  The GossipNode application module.
-  Starts supervisors, peer registry, mempool, gossip engine, and auxiliary services.
+  GossipNode is a GenServer-based mempool, peer registry, and transaction gossip/broadcast
+  system using idiomatic OTP (Supervisor, GenServer, Registry/ETS).
   """
-  use Application
 
-  @impl true
-  @spec start(Application.start_type(), term()) :: {:ok, pid()} | {:error, term()}
-  def start(_type, _args) do
-    children = [
-      {Registry, keys: :unique, name: GossipNode.PeerRegistry},
-      {GossipNode.Mempool, []},
-      {GossipNode.GossipServer, []},
-      {GossipNode.PeerDiscovery, []},
-      {GossipNode.PeerConnectionManager, []},
-      {GossipNode.PeerSampling, []},
-      {GossipNode.AntiEntropy, []},
-      {GossipNode.PeerScoring, []}
-    ]
-
-    opts = [strategy: :one_for_one, name: GossipNode.Supervisor]
-    Supervisor.start_link(children, opts)
-  end
-end
-
-defmodule GossipNode.Mempool do
-  @moduledoc """
-  The GossipNode Mempool module.
-  Handles transaction validation, deduplication, expiration, and propagation.
-  """
   use GenServer
 
-  # Client API
-  @doc """
-  Adds a transaction to the mempool.
-  """
-  @spec add_tx(term()) :: :ok | {:error, term()}
-  def add_tx(tx) do
-    GenServer.call(__MODULE__, :add_tx, tx)
-  end
+  alias GossipNode.Protocol, as: Protocol
+  alias GossipNode.Metrics
 
-  # Server Callbacks
+  @type peer_id :: pid() | binary()
+  @type tx_hash :: binary()
+  @type gossip_message :: Protocol.gossip_message()
+
+  @type state :: %{
+    peers: map(),
+    mempool: map(),
+    metrics: Metrics.metrics()
+  }
+
   @impl true
-  def init(_opts) do
-    process = spawn_link(__MODULE__, :loop, [])
-    {:ok, process}
+  def init(_) do
+    Metrics.start_link()
+    {:ok, %{
+      peers: %{
+        self() => %{
+          pid: self(),
+          last_seen: System.system_time(:second)
+        }
+      },
+      mempool: %{
+        tx_hash => gossip_message
+      },
+      metrics: Metrics.status()
+    }}
   end
 
-  def handle_call(:add_tx, _from, tx) do
-    case GossipNode.Protocol.validate_msg(tx) do
-      {:ok, validated_tx} ->
-        case GossipNode.Protocol.validate_message_size(validated_tx) do
-          :ok ->
-            {:reply, :ok, State.add_transaction(validated_tx)}
-          {:error, reason} ->
-            {:reply, {:error, reason}, State}
-        end
-      {:error, reason} ->
-        {:reply, {:error, reason}, State}
-    end
+  @impl true
+  def handle_call(:status, _from, state) do
+    {:reply, state, state}
   end
 
-  defp State, do: Agent.start_link(fn -> %{} end)
-
-  defp add_transaction(state, tx) do
-    Agent.update_state(__MODULE__, fn s -> Map.put(s, :txs, [tx | s.txs || []]) end)
+  @impl true
+  def handle_cast({:send_message, message}, state) do
+    Metrics.increment_sent()
+    {:noreply, state}
   end
 
-  # ... (rest of the module implementation)
+  @impl true
+  def handle_cast({:receive_message, message}, state) do
+    Metrics.increment_received()
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_cast({:drop_message, message}, state) do
+    Metrics.increment_dropped()
+    {:noreply, state}
+  end
+
+  @impl true
+  def handle_info(:status, state) do
+    {:noreply, state}
+  end
+
+  @doc """
+  Starts the GossipNode server.
+  """
+  @spec start_link() :: {:ok, pid()}
+  def start_link() do
+    GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+  end
+
+  @doc """
+  Returns the current status of the GossipNode.
+  """
+  @spec status() :: state()
+  def status() do
+    GenServer.call(__MODULE__, :status)
+  end
+
+  @doc """
+  Sends a message to the GossipNode.
+  """
+  @spec send_message(gossip_message()) :: :ok
+  def send_message(message) do
+    GenServer.cast(__MODULE__, {:send_message, message})
+  end
+
+  @doc """
+  Receives a message from the GossipNode.
+  """
+  @spec receive_message(gossip_message()) :: :ok
+  def receive_message(message) do
+    GenServer.cast(__MODULE__, {:receive_message, message})
+  end
+
+  @doc """
+  Drops a message in the GossipNode.
+  """
+  @spec drop_message(gossip_message()) :: :ok
+  def drop_message(message) do
+    GenServer.cast(__MODULE__, {:drop_message, message})
+  end
+
+  @doc """
+  Returns the current metrics from the GossipNode.
+  """
+  @spec metrics() :: Metrics.metrics()
+  def metrics() do
+    Metrics.status()
+  end
+
+  @doc """
+  Resets the metrics counters in the GossipNode.
+  """
+  @spec reset_metrics() :: :ok
+  def reset_metrics() do
+    Metrics.reset()
+  end
 end

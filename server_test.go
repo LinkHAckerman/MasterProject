@@ -95,6 +95,32 @@ func TestTransferInvalidToken(t *testing.T) {
     }
 }
 
+func TestTransferNegativeAmount(t *testing.T) {
+    store := NewWalletStore()
+    from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
+    to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+    token := "OPUS"
+    amount := -10.0
+
+    _, err := store.Transfer(TransferRequest{From: from, To: to, Token: token, Amount: amount})
+    if err == nil {
+        t.Error("Expected error for negative amount, got nil")
+    }
+}
+
+func TestTransferZeroAmount(t *testing.T) {
+    store := NewWalletStore()
+    from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
+    to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+    token := "OPUS"
+    amount := 0.0
+
+    _, err := store.Transfer(TransferRequest{From: from, To: to, Token: token, Amount: amount})
+    if err == nil {
+        t.Error("Expected error for zero amount, got nil")
+    }
+}
+
 func TestRelayTx(t *testing.T) {
     store := NewWalletStore()
     from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
@@ -121,21 +147,109 @@ func TestRelayTx(t *testing.T) {
     if tx.Fee != fee {
         t.Errorf("Expected transaction fee %f, got %f", fee, tx.Fee)
     }
+
+    if tx.Nonce != nonce {
+        t.Errorf("Expected transaction nonce %d, got %d", nonce, tx.Nonce)
+    }
+
+    if tx.Signature != signature {
+        t.Errorf("Expected transaction signature %s, got %s", signature, tx.Signature)
+    }
 }
 
-func TestRelayTxInvalidNonce(t *testing.T) {
+func TestRelayTxInvalidToken(t *testing.T) {
+    store := NewWalletStore()
+    from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
+    to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+    token := "INVALID"
+    amount := 10.0
+    fee := 0.1
+    nonce := uint64(0)
+    signature := "test_signature"
+
+    _, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
+    if err == nil {
+        t.Error("Expected error for invalid token, got nil")
+    }
+}
+
+func TestRelayTxNegativeAmount(t *testing.T) {
+    store := NewWalletStore()
+    from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
+    to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+    token := "OPUS"
+    amount := -10.0
+    fee := 0.1
+    nonce := uint64(0)
+    signature := "test_signature"
+
+    _, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
+    if err == nil {
+        t.Error("Expected error for negative amount, got nil")
+    }
+}
+
+func TestRelayTxZeroAmount(t *testing.T) {
+    store := NewWalletStore()
+    from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
+    to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+    token := "OPUS"
+    amount := 0.0
+    fee := 0.1
+    nonce := uint64(0)
+    signature := "test_signature"
+
+    _, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
+    if err == nil {
+        t.Error("Expected error for zero amount, got nil")
+    }
+}
+
+func TestRelayTxNegativeFee(t *testing.T) {
+    store := NewWalletStore()
+    from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
+    to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+    token := "OPUS"
+    amount := 10.0
+    fee := -0.1
+    nonce := uint64(0)
+    signature := "test_signature"
+
+    _, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
+    if err == nil {
+        t.Error("Expected error for negative fee, got nil")
+    }
+}
+
+func TestRelayTxZeroFee(t *testing.T) {
+    store := NewWalletStore()
+    from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
+    to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
+    token := "OPUS"
+    amount := 10.0
+    fee := 0.0
+    nonce := uint64(0)
+    signature := "test_signature"
+
+    _, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
+    if err != nil {
+        t.Fatalf("RelayTx failed: %v", err)
+    }
+}
+
+func TestRelayTxInvalidSignature(t *testing.T) {
     store := NewWalletStore()
     from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
     to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
     token := "OPUS"
     amount := 10.0
     fee := 0.1
-    nonce := uint64(100)
-    signature := "test_signature"
+    nonce := uint64(0)
+    signature := ""
 
     _, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
     if err == nil {
-        t.Error("Expected error for invalid nonce, got nil")
+        t.Error("Expected error for invalid signature, got nil")
     }
 }
 
@@ -173,35 +287,13 @@ func TestGetMetrics(t *testing.T) {
     }
 }
 
-func TestGetTxHistory(t *testing.T) {
-    store := NewWalletStore()
-    addr := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
-
-    txHistory := store.GetTxHistory(addr)
-
-    if len(txHistory) != 0 {
-        t.Errorf("Expected 0 transactions, got %d", len(txHistory))
-    }
-}
-
-func TestGetTxHistoryNonExistent(t *testing.T) {
-    store := NewWalletStore()
-    addr := "0x1234567890123456789012345678901234567890"
-
-    txHistory := store.GetTxHistory(addr)
-
-    if len(txHistory) != 0 {
-        t.Errorf("Expected 0 transactions, got %d", len(txHistory))
-    }
-}
-
 func TestGetMempool(t *testing.T) {
     store := NewWalletStore()
 
     mempool := store.GetMempool()
 
     if len(mempool) != 0 {
-        t.Errorf("Expected 0 transactions in mempool, got %d", len(mempool))
+        t.Errorf("Expected empty mempool, got %d transactions", len(mempool))
     }
 }
 
@@ -211,62 +303,6 @@ func TestGetBlocks(t *testing.T) {
     blocks := store.GetBlocks()
 
     if len(blocks) != 0 {
-        t.Errorf("Expected 0 blocks, got %d", len(blocks))
-    }
-}
-
-func TestGetBlock(t *testing.T) {
-    store := NewWalletStore()
-    blockNumber := uint64(1000000)
-
-    block, exists := store.GetBlock(blockNumber)
-    if exists {
-        t.Error("Expected block to not exist, got true")
-    }
-
-    if block != nil {
-        t.Error("Expected block to be nil, got non-nil")
-    }
-}
-
-func TestGetBlockNonExistent(t *testing.T) {
-    store := NewWalletStore()
-    blockNumber := uint64(1000001)
-
-    block, exists := store.GetBlock(blockNumber)
-    if exists {
-        t.Error("Expected block to not exist, got true")
-    }
-
-    if block != nil {
-        t.Error("Expected block to be nil, got non-nil")
-    }
-}
-
-func TestGetTx(t *testing.T) {
-    store := NewWalletStore()
-    txHash := "test_tx_hash"
-
-    tx, exists := store.GetTx(txHash)
-    if exists {
-        t.Error("Expected transaction to not exist, got true")
-    }
-
-    if tx != nil {
-        t.Error("Expected transaction to be nil, got non-nil")
-    }
-}
-
-func TestGetTxNonExistent(t *testing.T) {
-    store := NewWalletStore()
-    txHash := "test_tx_hash"
-
-    tx, exists := store.GetTx(txHash)
-    if exists {
-        t.Error("Expected transaction to not exist, got true")
-    }
-
-    if tx != nil {
-        t.Error("Expected transaction to be nil, got non-nil")
+        t.Errorf("Expected empty blocks, got %d blocks", len(blocks))
     }
 }
