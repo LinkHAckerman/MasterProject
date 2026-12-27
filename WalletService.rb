@@ -28,10 +28,10 @@ module MagnumOpus
   # MagnumOpus::WalletService
   #
   # High-performance, fault-tolerant glue-layer service for the Magnum Opus Web3 ecosystem.
-  # Bridges frontend telemetry, backend transaction processors, smart contracts, and
-  # highfrequency crypto computation engines with realtime multichain balances,
-  # automated exchangerate feeds, DeFi impermanentloss models, gasestimation oracles,
-  # and NFT assetportfolio metadata.
+  # Bridges front‑end telemetry, back‑end transaction processors, smart contracts, and
+  # high‑frequency crypto computation engines with real‑time multi‑chain balances,
+  # automated exchange‑rate feeds, DeFi impermanent‑loss models, gas‑estimation oracles,
+  # and NFT asset‑portfolio metadata.
   #
   class WalletService
     include MonitorMixin
@@ -45,7 +45,7 @@ module MagnumOpus
     MAX_RETRY_ATTEMPTS    = 3
     MAX_REQUESTS_PER_MIN  = 30
 
-    # Fallback rates in USD when external pricing APIs are unavailable or ratelimited
+    # Fallback rates in USD when external pricing APIs are unavailable or rate‑limited
     FALLBACK_RATES = {
       'eth'       => BigDecimal('3450.75'),
       'ethereum'  => BigDecimal('3450.75'),
@@ -79,7 +79,7 @@ module MagnumOpus
       bsc:       { name: 'BNB Smart Chain',    native: 'BNB',   chain_id: 56,    block_time_sec: 3.0,  rpc: 'https://bsc-dataseed.binance.org' }
     }.freeze
 
-    # Token metadata per chain  address, decimals and CoinGecko identifier
+    # Token metadata per chain – address, decimals and CoinGecko identifier
     KNOWN_TOKENS = {
       ethereum: {
         'USDT' => { address: '0xdAC17F958D2ee523a2206206994597C13D831ec7', decimals: 6,  coingecko_id: 'tether' },
@@ -151,7 +151,7 @@ module MagnumOpus
       end
     end
 
-    # Alias for price  more expressive when dealing with USD values.
+    # Alias for price – more expressive when dealing with USD values.
     def price_usd(symbol)
       price(symbol)
     end
@@ -194,14 +194,13 @@ module MagnumOpus
                 when :solana
                   fetch_solana_native_balance(address)
                 else
-                  raise ArgumentError, "Unsupported chain #{chain}"
+                  raise ArgumentError, "Unsupported chain for native balance"
                 end
       store_in_cache(cache_key, balance)
       balance
     end
 
     # Retrieves the token balance for an address on a given chain.
-    # token_symbol must exist in KNOWN_TOKENS[chain].
     def token_balance(address, chain, token_symbol)
       validate_address!(address, chain)
       chain_key = chain.to_sym
@@ -210,264 +209,33 @@ module MagnumOpus
       token_info = KNOWN_TOKENS.dig(chain_key, token_symbol.to_s.upcase)
       raise ArgumentError, "Unknown token #{token_symbol} on #{chain}" unless token_info
 
-      cache_key = "balance:token:#{chain_key}:#{address.downcase}:#{token_symbol.downcase}"
+      cache_key = "balance:token:#{chain_key}:#{token_symbol.upcase}:#{address.downcase}"
       cached = fetch_from_cache(cache_key)
       return cached if cached
 
       balance = case chain_key
                 when :ethereum, :bsc, :polygon, :arbitrum, :optimism, :avalanche
-                  fetch_evm_token_balance(address, chain_key, token_info[:address], token_info[:decimals])
+                  fetch_evm_token_balance(address, token_info[:address], token_info[:decimals], chain_key)
                 when :solana
                   fetch_solana_token_balance(address, token_info[:address], token_info[:decimals])
                 else
-                  raise ArgumentError, "Unsupported chain #{chain}"
+                  raise ArgumentError, "Unsupported chain for token balance"
                 end
       store_in_cache(cache_key, balance)
       balance
     end
 
-    # Retrieves the total USD value of all native and known tokens for an address on a given chain.
-    def portfolio_value(address, chain)
-      validate_address!(address, chain)
-      chain_key = chain.to_sym
-      raise ArgumentError, "Unsupported chain #{chain}" unless SUPPORTED_CHAINS.include?(chain_key)
-
-      cache_key = "portfolio:#{chain_key}:#{address.downcase}"
-      cached = fetch_from_cache(cache_key)
-      return cached if cached
-
-      total_value = BigDecimal('0')
-
-      # Native balance
-      native_balance = self.native_balance(address, chain)
-      native_price = price(CHAIN_METADATA[chain_key][:native].downcase)
-      total_value += native_balance * native_price
-
-      # Token balances
-      KNOWN_TOKENS[chain_key]&.each do |token_symbol, token_info|
-        begin
-          token_balance = self.token_balance(address, chain, token_symbol)
-          token_price = price(token_info[:coingecko_id])
-          total_value += token_balance * token_price
-        rescue StandardError => e
-          @logger.warn "Failed to fetch balance for #{token_symbol} on #{chain}: #{e.message}"
-        end
-      end
-
-      store_in_cache(cache_key, total_value.to_f)
-      total_value.to_f
-    end
-
     # ---------------------------------------------------------------------
-    # Private methods
+    # Internal helpers
     # ---------------------------------------------------------------------
     private
 
-    # Fetches JSON from a URI with retry logic and timeout.
-    def fetch_json(uri)
-      attempt = 0
-      begin
-        attempt += 1
-        http = Net::HTTP.new(uri.host, uri.port)
-        http.use_ssl = true
-        http.open_timeout = DEFAULT_TIMEOUT_SEC
-        http.read_timeout = DEFAULT_TIMEOUT_SEC
-
-        request = Net::HTTP::Get.new(uri)
-        response = http.request(request)
-
-        case response
-        when Net::HTTPSuccess
-          JSON.parse(response.body)
-        when Net::HTTPTooManyRequests
-          raise RateLimitError, "Rate limited by #{uri.host}"
-        else
-          raise NetworkError, "HTTP request failed with code #{response.code}"
-        end
-      rescue Net::OpenTimeout, Net::ReadTimeout => e
-        raise NetworkError, "Request timeout: #{e.message}"
-      rescue JSON::ParserError => e
-        raise NetworkError, "Invalid JSON response: #{e.message}"
-      rescue StandardError => e
-        if attempt < MAX_RETRY_ATTEMPTS
-          @logger.warn "Attempt #{attempt} failed for #{uri}: #{e.message}. Retrying..."
-          sleep(1)
-          retry
-        else
-          raise NetworkError, "Max retries exceeded for #{uri}: #{e.message}"
-        end
-      end
-    end
-
-    # Validates an address for a given chain.
-    def validate_address!(address, chain)
-      chain_key = chain.to_sym
-      raise ArgumentError, "Unsupported chain #{chain}" unless SUPPORTED_CHAINS.include?(chain_key)
-
-      case chain_key
-      when :ethereum, :bsc, :polygon, :arbitrum, :optimism, :avalanche
-        unless address.match?(/^0x[a-fA-F0-9]{40}$/)
-          raise InvalidAddressError, "Invalid EVM address format: #{address}"
-        end
-      when :solana
-        unless address.match?(/^[1-9A-HJ-NP-Za-km-z]{32,44}$/)
-          raise InvalidAddressError, "Invalid Solana address format: #{address}"
-        end
-      else
-        raise ArgumentError, "Unsupported chain #{chain}"
-      end
-    end
-
-    # Fetches the native balance for an EVM address.
-    def fetch_evm_native_balance(address, chain_key)
-      api_info = EVM_EXPLORER_APIS[chain_key]
-      api_key = ENV[api_info[:key_env]]
-      raise ConfigurationError, "Missing API key for #{chain_key}" unless api_key
-
-      uri = URI(api_info[:base])
-      uri.query = URI.encode_www_form(
-        module: 'account',
-        action: 'balance',
-        address: address,
-        tag: 'latest',
-        apikey: api_key
-      )
-
-      json = fetch_json(uri)
-      if json['result']
-        BigDecimal(json['result']) / BigDecimal('1e18')
-      else
-        raise OracleError, "Failed to fetch native balance for #{address} on #{chain_key}: #{json['message']}"
-      end
-    end
-
-    # Fetches the token balance for an EVM address.
-    def fetch_evm_token_balance(address, chain_key, token_address, decimals)
-      api_info = EVM_EXPLORER_APIS[chain_key]
-      api_key = ENV[api_info[:key_env]]
-      raise ConfigurationError, "Missing API key for #{chain_key}" unless api_key
-
-      uri = URI(api_info[:base])
-      uri.query = URI.encode_www_form(
-        module: 'account',
-        action: 'tokenbalance',
-        contractaddress: token_address,
-        address: address,
-        tag: 'latest',
-        apikey: api_key
-      )
-
-      json = fetch_json(uri)
-      if json['result']
-        BigDecimal(json['result']) / BigDecimal('10')**decimals
-      else
-        raise OracleError, "Failed to fetch token balance for #{address} on #{chain_key}: #{json['message']}"
-      end
-    end
-
-    # Fetches the native balance for a Solana address.
-    def fetch_solana_native_balance(address)
-      uri = URI(CHAIN_METADATA[:solana][:rpc])
-      request_body = {
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'getBalance',
-        params: [address]
-      }.to_json
-
-      json = fetch_json_with_post(uri, request_body)
-      if json['result'] && json['result']['value']
-        BigDecimal(json['result']['value']) / BigDecimal('1e9')
-      else
-        raise OracleError, "Failed to fetch native balance for #{address} on Solana: #{json['error']}"
-      end
-    end
-
-    # Fetches the token balance for a Solana address.
-    def fetch_solana_token_balance(address, token_address, decimals)
-      uri = URI(CHAIN_METADATA[:solana][:rpc])
-      request_body = {
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'getTokenAccountsByOwner',
-        params: [
-          address,
-          {
-            mint: token_address
-          },
-          {
-            encoding: 'jsonParsed'
-          }
-        ]
-      }.to_json
-
-      json = fetch_json_with_post(uri, request_body)
-      if json['result'] && json['result']['value'] && json['result']['value'].any?
-        token_account = json['result']['value'].first['account']['data']['parsed']['info']
-        BigDecimal(token_account['tokenAmount']['amount']) / BigDecimal('10')**decimals
-      else
-        BigDecimal('0')
-      end
-    end
-
-    # Fetches JSON from a URI using POST with retry logic and timeout.
-    def fetch_json_with_post(uri, request_body)
-      attempt = 0
-      begin
-        attempt += 1
-        http = Net::HTTP.new(uri.host, uri.port)
-        http.use_ssl = true
-        http.open_timeout = DEFAULT_TIMEOUT_SEC
-        http.read_timeout = DEFAULT_TIMEOUT_SEC
-
-        request = Net::HTTP::Post.new(uri)
-        request['Content-Type'] = 'application/json'
-        request.body = request_body
-
-        response = http.request(request)
-
-        case response
-        when Net::HTTPSuccess
-          JSON.parse(response.body)
-        when Net::HTTPTooManyRequests
-          raise RateLimitError, "Rate limited by #{uri.host}"
-        else
-          raise NetworkError, "HTTP request failed with code #{response.code}"
-        end
-      rescue Net::OpenTimeout, Net::ReadTimeout => e
-        raise NetworkError, "Request timeout: #{e.message}"
-      rescue JSON::ParserError => e
-        raise NetworkError, "Invalid JSON response: #{e.message}"
-      rescue StandardError => e
-        if attempt < MAX_RETRY_ATTEMPTS
-          @logger.warn "Attempt #{attempt} failed for #{uri}: #{e.message}. Retrying..."
-          sleep(1)
-          retry
-        else
-          raise NetworkError, "Max retries exceeded for #{uri}: #{e.message}"
-        end
-      end
-    end
-
-    # Enforces the rate limit by tracking request timestamps.
-    def enforce_rate_limit!
-      synchronize do
-        @request_timestamps.reject! { |t| t < Time.now - 60 }
-        if @request_timestamps.size >= MAX_REQUESTS_PER_MIN
-          oldest = @request_timestamps.first
-          sleep_time = [oldest + 60 - Time.now, 0].max
-          sleep(sleep_time)
-          @request_timestamps.shift
-        end
-        @request_timestamps << Time.now
-      end
-    end
-
-    # Fetches a value from the cache if it exists and is not expired.
+    # Simple in‑memory cache with TTL.
     def fetch_from_cache(key)
       synchronize do
         entry = @cache[key]
-        if entry && entry[:expires_at] > Time.now
+        return nil unless entry
+        if Time.now < entry[:expires_at]
           entry[:value]
         else
           @cache.delete(key)
@@ -476,24 +244,189 @@ module MagnumOpus
       end
     end
 
-    # Stores a value in the cache with an expiration time.
     def store_in_cache(key, value)
       synchronize do
-        @cache[key] = {
-          value: value,
-          expires_at: Time.now + @cache_ttl_sec
-        }
+        @cache[key] = {value: value, expires_at: Time.now + @cache_ttl_sec}
       end
     end
 
-    # Returns a fallback price or raises an error if no fallback exists.
+    # Rate‑limit enforcement – simple sliding‑window.
+    def enforce_rate_limit!
+      now = Time.now
+      synchronize do
+        @request_timestamps.reject! { |t| now - t > 60 }
+        if @request_timestamps.size >= MAX_REQUESTS_PER_MIN
+          raise RateLimitError, "Exceeded #{MAX_REQUESTS_PER_MIN} requests per minute"
+        end
+        @request_timestamps << now
+      end
+    end
+
+    # Generic GET JSON fetch with retries and timeout.
+    def fetch_json(uri_str)
+      uri = uri_str.is_a?(URI) ? uri_str : URI(uri_str)
+      attempts = 0
+      begin
+        attempts += 1
+        http = Net::HTTP.new(uri.host, uri.port)
+        http.use_ssl = (uri.scheme == 'https')
+        http.read_timeout = DEFAULT_TIMEOUT_SEC
+        request = Net::HTTP::Get.new(uri)
+        response = http.request(request)
+        unless response.is_a?(Net::HTTPSuccess)
+          raise NetworkError, "HTTP #{response.code} #{response.message}"
+        end
+        JSON.parse(response.body)
+      rescue StandardError => e
+        if attempts < MAX_RETRY_ATTEMPTS
+          sleep(0.5 * attempts)
+          retry
+        else
+          raise NetworkError, e.message
+        end
+      end
+    end
+
+    # POST JSON fetch used for RPC calls (e.g., Solana).
+    def fetch_json_with_body(uri_str, body)
+      uri = URI(uri_str)
+      attempts = 0
+      begin
+        attempts += 1
+        http = Net::HTTP.new(uri.host, uri.port)
+        http.use_ssl = (uri.scheme == 'https')
+        http.read_timeout = DEFAULT_TIMEOUT_SEC
+        request = Net::HTTP::Post.new(uri)
+        request['Content-Type'] = 'application/json'
+        request.body = body
+        response = http.request(request)
+        unless response.is_a?(Net::HTTPSuccess)
+          raise NetworkError, "HTTP #{response.code} #{response.message}"
+        end
+        JSON.parse(response.body)
+      rescue StandardError => e
+        if attempts < MAX_RETRY_ATTEMPTS
+          sleep(0.5 * attempts)
+          retry
+        else
+          raise NetworkError, e.message
+        end
+      end
+    end
+
+    # Return fallback price or raise if unknown.
     def fallback_or_raise(key)
       if FALLBACK_RATES.key?(key)
-        @logger.warn "Using fallback price for #{key}: #{FALLBACK_RATES[key]}"
         FALLBACK_RATES[key]
       else
-        raise OracleError, "No price available for #{key} and no fallback exists"
+        raise OracleError, "No price data for #{key} and no fallback available"
       end
+    end
+
+    # Basic address validation for EVM and Solana.
+    def validate_address!(address, chain)
+      raise InvalidAddressError, "Address cannot be nil or empty" if address.nil? || address.empty?
+      case chain.to_sym
+      when :solana
+        unless address.match?(/\A[1-9A-HJ-NP-Za-km-z]{32,44}\z/)
+          raise InvalidAddressError, "Invalid Solana address #{address}"
+        end
+      else
+        unless address.match?(/\A0x[0-9a-fA-F]{40}\z/)
+          raise InvalidAddressError, "Invalid EVM address #{address}"
+        end
+      end
+    end
+
+    # ---------------------------------------------------------------------
+    # EVM helpers
+    # ---------------------------------------------------------------------
+    def fetch_evm_native_balance(address, chain_key)
+      api = EVM_EXPLORER_APIS[chain_key]
+      raise ArgumentError, "No explorer API configured for #{chain_key}" unless api
+      base = api[:base]
+      api_key = ENV[api[:key_env]]
+      raise ConfigurationError, "Missing API key env #{api[:key_env]}" unless api_key && !api_key.empty?
+
+      uri = "#{base}?module=account&action=balance&address=#{address}&tag=latest&apikey=#{api_key}"
+      json = fetch_json(uri)
+      if json['status'] == '1' && json['result']
+        wei = BigDecimal(json['result'])
+        # Assume 18 decimals for native token (most EVM chains)
+        wei / (10 ** 18)
+      else
+        raise OracleError, "Failed to fetch native balance: #{json['message'] || 'unknown'}"
+      end
+    end
+
+    def fetch_evm_token_balance(address, contract, decimals, chain_key)
+      api = EVM_EXPLORER_APIS[chain_key]
+      raise ArgumentError, "No explorer API configured for #{chain_key}" unless api
+      base = api[:base]
+      api_key = ENV[api[:key_env]]
+      raise ConfigurationError, "Missing API key env #{api[:key_env]}" unless api_key && !api_key.empty?
+
+      uri = "#{base}?module=account&action=tokenbalance&contractaddress=#{contract}&address=#{address}&tag=latest&apikey=#{api_key}"
+      json = fetch_json(uri)
+      if json['status'] == '1' && json['result']
+        raw = BigDecimal(json['result'])
+        raw / (10 ** decimals)
+      else
+        raise OracleError, "Failed to fetch token balance: #{json['message'] || 'unknown'}"
+      end
+    end
+
+    # ---------------------------------------------------------------------
+    # Solana helpers
+    # ---------------------------------------------------------------------
+    def fetch_solana_native_balance(address)
+      rpc = CHAIN_METADATA[:solana][:rpc]
+      payload = {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'getBalance',
+        params: [address]
+      }.to_json
+      json = fetch_json_with_body(rpc, payload)
+      if json['result']
+        lamports = BigDecimal(json['result'])
+        lamports / (10 ** 9) # 1 SOL = 1e9 lamports
+      else
+        raise OracleError, "Failed to fetch Solana native balance"
+      end
+    end
+
+    def fetch_solana_token_balance(address, mint, decimals)
+      rpc = CHAIN_METADATA[:solana][:rpc]
+      payload = {
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'getTokenAccountsByOwner',
+        params: [
+          address,
+          { mint: mint },
+          { encoding: 'jsonParsed' }
+        ]
+      }.to_json
+      json = fetch_json_with_body(rpc, payload)
+      if json['result'] && json['result']['value']
+        total = json['result']['value'].reduce(BigDecimal('0')) do |sum, acct|
+          amount_str = acct.dig('account', 'data', 'parsed', 'info', 'tokenAmount', 'amount')
+          sum + BigDecimal(amount_str || '0')
+        end
+        total / (10 ** decimals)
+      else
+        BigDecimal('0')
+      end
+    end
+
+    # ---------------------------------------------------------------------
+    # Utility
+    # ---------------------------------------------------------------------
+    public
+    # Clears the internal cache – useful for testing or manual refresh.
+    def clear_cache!
+      synchronize { @cache.clear }
     end
   end
 end

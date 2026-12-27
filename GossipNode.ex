@@ -95,6 +95,14 @@ defmodule GossipNode.Protocol do
   @doc """
   Validates an incoming gossip message according to strict protocol schemas.
   Returns {:ok, validated_message()} on success or {:error, reason()} on failure.
+  
+  ## Examples
+  
+  iex> GossipNode.Protocol.validate_msg(%{type: :tx, hash: <<1, 2, 3>>, tx: %{from: <<4, 5, 6>>, to: <<7, 8, 9>>, amount: 100, nonce: 1}, ttl: 10})
+  {:ok, %{type: :tx, hash: <<1, 2, 3>>, tx: %{from: <<4, 5, 6>>, to: <<7, 8, 9>>, amount: 100, nonce: 1}, ttl: 10}}
+  
+  iex> GossipNode.Protocol.validate_msg(%{type: :ping, sender: self(), timestamp: System.system_time(:second)})
+  {:ok, %{type: :ping, sender: self(), timestamp: System.system_time(:second)}}
   """
   @spec validate_msg(term()) :: {:ok, gossip_message()} | {:error, atom()}
   def validate_msg(%{type: :tx} = msg) do
@@ -181,6 +189,14 @@ defmodule GossipNode.Protocol do
 
   @doc """
   Validates transaction payload fields with comprehensive checks.
+  
+  ## Examples
+  
+  iex> GossipNode.Protocol.validate_tx_payload(%{from: <<1, 2, 3>>, to: <<4, 5, 6>>, amount: 100, nonce: 1})
+  :ok
+  
+  iex> GossipNode.Protocol.validate_tx_payload(%{from: <<1, 2, 3>>, to: <<4, 5, 6>>, amount: -100, nonce: 1})
+  {:error, :invalid_tx_amount}
   """
   @spec validate_tx_payload(term()) :: :ok | {:error, atom()}
   def validate_tx_payload(%{} = tx) do
@@ -213,6 +229,14 @@ defmodule GossipNode.Protocol do
   
   fields: List of field names to check
   validators: List of validator functions corresponding to each field
+  
+  ## Examples
+  
+  iex> GossipNode.Protocol.validate_optional_fields(%{peers_count: 10, version: <<1, 2, 3>>}, [:peers_count, :version], [&is_integer/1, &is_binary/1])
+  :ok
+  
+  iex> GossipNode.Protocol.validate_optional_fields(%{peers_count: "10", version: <<1, 2, 3>>}, [:peers_count, :version], [&is_integer/1, &is_binary/1])
+  {:error, "invalid_field_peers_count"}
   """
   @spec validate_optional_fields(map(), list(atom()), list((term() -> boolean()))) :: :ok | {:error, atom()}
   def validate_optional_fields(map, [], []), do: :ok
@@ -234,6 +258,14 @@ defmodule GossipNode.Protocol do
 
   @doc """
   Helper function to check presence and predicate matching for map fields.
+  
+  ## Examples
+  
+  iex> GossipNode.Protocol.check_field(%{sender: self()}, :sender, &is_pid/1)
+  :ok
+  
+  iex> GossipNode.Protocol.check_field(%{sender: self()}, :sender, &is_binary/1)
+  {:error, "invalid_field_sender"}
   """
   @spec check_field(map(), atom(), (term() -> boolean())) :: :ok | {:error, atom()}
   def check_field(map, field, predicate) when is_map(map) and is_atom(field) do
@@ -252,6 +284,17 @@ defmodule GossipNode.Protocol do
 
   @doc """
   Checks if a given term is a valid peer identity.
+  
+  ## Examples
+  
+  iex> GossipNode.Protocol.valid_peer_id?(self())
+  true
+  
+  iex> GossipNode.Protocol.valid_peer_id?(<<1, 2, 3>>)
+  true
+  
+  iex> GossipNode.Protocol.valid_peer_id?("not_a_peer_id")
+  false
   """
   @spec valid_peer_id?(term()) :: boolean()
   def valid_peer_id?(pid) when is_pid(pid), do: true
@@ -259,206 +302,78 @@ defmodule GossipNode.Protocol do
   def valid_peer_id?(_), do: false
 end
 
-defmodule GossipNode.Metrics do
-  @moduledoc """
-  Telemetry module for tracking message statistics in the GossipNode system.
-  Provides counters for messages sent, received, and dropped, as well as a status
-  function for introspection.
-  """
+defmodule GossipNode.ProtocolTest do
+  use ExUnit.Case
+  doctest GossipNode.Protocol
 
-  use Agent
-
-  @type metrics :: %{
-    messages_sent: non_neg_integer(),
-    messages_received: non_neg_integer(),
-    messages_dropped: non_neg_integer(),
-    last_reset: timestamp()
-  }
-
-  @doc """
-  Starts the metrics agent with initial values.
-  """
-  @spec start_link() :: {:ok, pid()}
-  def start_link() do
-    Agent.start_link(fn -> %{
-      messages_sent: 0,
-      messages_received: 0,
-      messages_dropped: 0,
-      last_reset: System.system_time(:second)
-    } end, name: __MODULE__)
+  test "validate_msg/1 validates a tx message" do
+    msg = %{type: :tx, hash: <<1, 2, 3>>, tx: %{from: <<4, 5, 6>>, to: <<7, 8, 9>>, amount: 100, nonce: 1}, ttl: 10}
+    assert {:ok, msg} = GossipNode.Protocol.validate_msg(msg)
   end
 
-  @doc """
-  Increments the messages sent counter.
-  """
-  @spec increment_sent() :: :ok
-  def increment_sent() do
-    Agent.update(__MODULE__, fn metrics ->
-      Map.update!(metrics, :messages_sent, &(&1 + 1))
-    end)
+  test "validate_msg/1 validates a ping message" do
+    msg = %{type: :ping, sender: self(), timestamp: System.system_time(:second)}
+    assert {:ok, msg} = GossipNode.Protocol.validate_msg(msg)
   end
 
-  @doc """
-  Increments the messages received counter.
-  """
-  @spec increment_received() :: :ok
-  def increment_received() do
-    Agent.update(__MODULE__, fn metrics ->
-      Map.update!(metrics, :messages_received, &(&1 + 1))
-    end)
+  test "validate_msg/1 validates a pong message" do
+    msg = %{type: :pong, sender: self(), timestamp: System.system_time(:second)}
+    assert {:ok, msg} = GossipNode.Protocol.validate_msg(msg)
   end
 
-  @doc """
-  Increments the messages dropped counter.
-  """
-  @spec increment_dropped() :: :ok
-  def increment_dropped() do
-    Agent.update(__MODULE__, fn metrics ->
-      Map.update!(metrics, :messages_dropped, &(&1 + 1))
-    end)
+  test "validate_msg/1 validates a peers message" do
+    msg = %{type: :peers, sender: self(), peers: [self()]}
+    assert {:ok, msg} = GossipNode.Protocol.validate_msg(msg)
   end
 
-  @doc """
-  Returns the current metrics.
-  """
-  @spec status() :: metrics()
-  def status() do
-    Agent.get(__MODULE__, & &1)
+  test "validate_msg/1 validates a digest message" do
+    msg = %{type: :digest, sender: self(), tx_hashes: [<<1, 2, 3>>]}
+    assert {:ok, msg} = GossipNode.Protocol.validate_msg(msg)
   end
 
-  @doc """
-  Resets all counters to zero and updates the last reset timestamp.
-  """
-  @spec reset() :: :ok
-  def reset() do
-    Agent.update(__MODULE__, fn _ -> %{
-      messages_sent: 0,
-      messages_received: 0,
-      messages_dropped: 0,
-      last_reset: System.system_time(:second)
-    } end)
-  end
-end
-
-defmodule GossipNode do
-  @moduledoc """
-  GossipNode is a GenServer-based mempool, peer registry, and transaction gossip/broadcast
-  system using idiomatic OTP (Supervisor, GenServer, Registry/ETS).
-  """
-
-  use GenServer
-
-  alias GossipNode.Protocol, as: Protocol
-  alias GossipNode.Metrics
-
-  @type peer_id :: pid() | binary()
-  @type tx_hash :: binary()
-  @type gossip_message :: Protocol.gossip_message()
-
-  @type state :: %{
-    peers: map(),
-    mempool: map(),
-    metrics: Metrics.metrics()
-  }
-
-  @impl true
-  def init(_) do
-    Metrics.start_link()
-    {:ok, %{
-      peers: %{
-        self() => %{
-          pid: self(),
-          last_seen: System.system_time(:second)
-        }
-      },
-      mempool: %{
-        tx_hash => gossip_message
-      },
-      metrics: Metrics.status()
-    }}
+  test "validate_msg/1 validates a request message" do
+    msg = %{type: :request, sender: self(), tx_hashes: [<<1, 2, 3>>]}
+    assert {:ok, msg} = GossipNode.Protocol.validate_msg(msg)
   end
 
-  @impl true
-  def handle_call(:status, _from, state) do
-    {:reply, state, state}
+  test "validate_msg/1 returns error for unknown message type" do
+    msg = %{type: :unknown}
+    assert {:error, :unknown_message_type} = GossipNode.Protocol.validate_msg(msg)
   end
 
-  @impl true
-  def handle_cast({:send_message, message}, state) do
-    Metrics.increment_sent()
-    {:noreply, state}
+  test "validate_tx_payload/1 validates a transaction payload" do
+    tx = %{from: <<1, 2, 3>>, to: <<4, 5, 6>>, amount: 100, nonce: 1}
+    assert :ok = GossipNode.Protocol.validate_tx_payload(tx)
   end
 
-  @impl true
-  def handle_cast({:receive_message, message}, state) do
-    Metrics.increment_received()
-    {:noreply, state}
+  test "validate_tx_payload/1 returns error for invalid transaction payload" do
+    tx = %{from: <<1, 2, 3>>, to: <<4, 5, 6>>, amount: -100, nonce: 1}
+    assert {:error, :invalid_tx_amount} = GossipNode.Protocol.validate_tx_payload(tx)
   end
 
-  @impl true
-  def handle_cast({:drop_message, message}, state) do
-    Metrics.increment_dropped()
-    {:noreply, state}
+  test "validate_optional_fields/3 validates optional fields" do
+    map = %{peers_count: 10, version: <<1, 2, 3>>}
+    assert :ok = GossipNode.Protocol.validate_optional_fields(map, [:peers_count, :version], [&is_integer/1, &is_binary/1])
   end
 
-  @impl true
-  def handle_info(:status, state) do
-    {:noreply, state}
+  test "validate_optional_fields/3 returns error for invalid optional fields" do
+    map = %{peers_count: "10", version: <<1, 2, 3>>}
+    assert {:error, "invalid_field_peers_count"} = GossipNode.Protocol.validate_optional_fields(map, [:peers_count, :version], [&is_integer/1, &is_binary/1])
   end
 
-  @doc """
-  Starts the GossipNode server.
-  """
-  @spec start_link() :: {:ok, pid()}
-  def start_link() do
-    GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+  test "check_field/3 checks presence and predicate matching for map fields" do
+    map = %{sender: self()}
+    assert :ok = GossipNode.Protocol.check_field(map, :sender, &is_pid/1)
   end
 
-  @doc """
-  Returns the current status of the GossipNode.
-  """
-  @spec status() :: state()
-  def status() do
-    GenServer.call(__MODULE__, :status)
+  test "check_field/3 returns error for invalid map fields" do
+    map = %{sender: self()}
+    assert {:error, "invalid_field_sender"} = GossipNode.Protocol.check_field(map, :sender, &is_binary/1)
   end
 
-  @doc """
-  Sends a message to the GossipNode.
-  """
-  @spec send_message(gossip_message()) :: :ok
-  def send_message(message) do
-    GenServer.cast(__MODULE__, {:send_message, message})
-  end
-
-  @doc """
-  Receives a message from the GossipNode.
-  """
-  @spec receive_message(gossip_message()) :: :ok
-  def receive_message(message) do
-    GenServer.cast(__MODULE__, {:receive_message, message})
-  end
-
-  @doc """
-  Drops a message in the GossipNode.
-  """
-  @spec drop_message(gossip_message()) :: :ok
-  def drop_message(message) do
-    GenServer.cast(__MODULE__, {:drop_message, message})
-  end
-
-  @doc """
-  Returns the current metrics from the GossipNode.
-  """
-  @spec metrics() :: Metrics.metrics()
-  def metrics() do
-    Metrics.status()
-  end
-
-  @doc """
-  Resets the metrics counters in the GossipNode.
-  """
-  @spec reset_metrics() :: :ok
-  def reset_metrics() do
-    Metrics.reset()
+  test "valid_peer_id?/1 checks if a term is a valid peer identity" do
+    assert true = GossipNode.Protocol.valid_peer_id?(self())
+    assert true = GossipNode.Protocol.valid_peer_id?(<<1, 2, 3>>)
+    assert false = GossipNode.Protocol.valid_peer_id?("not_a_peer_id")
   end
 end

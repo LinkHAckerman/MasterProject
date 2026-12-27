@@ -222,217 +222,524 @@ FOR EACH ROW
 EXECUTE FUNCTION set_updated_at();
 
 -- -----------------------------------------------------------------------------
--- 5. Static Monthly Partitions (pre‑create current and next month)
--- -----------------------------------------------------------------------------
-DO $$
-DECLARE
-    yr INT := EXTRACT(YEAR FROM CURRENT_DATE)::INT;
-    mo INT := EXTRACT(MONTH FROM CURRENT_DATE)::INT;
-BEGIN
-    PERFORM create_monthly_tx_partition(yr, mo);
-    PERFORM create_monthly_tx_partition(yr, mo + 1);
-END $$;
-
--- -----------------------------------------------------------------------------
--- 6. Indexes for Performance
--- -----------------------------------------------------------------------------
-CREATE INDEX IF NOT EXISTS idx_wallets_user_id ON wallets(user_id);
-CREATE INDEX IF NOT EXISTS idx_wallets_chain_address ON wallets(chain_family, address);
-CREATE INDEX IF NOT EXISTS idx_transactions_wallet_id ON transactions(wallet_id);
-CREATE INDEX IF NOT EXISTS idx_transactions_status_type ON transactions(status, tx_type);
-CREATE INDEX IF NOT EXISTS idx_transactions_created_at ON transactions(created_at DESC);
-CREATE INDEX IF NOT EXISTS idx_transactions_hash ON transactions(tx_hash);
-
--- -----------------------------------------------------------------------------
--- 7. NFT & Collection Tables
+-- 5. NFTs & Collections
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS nft_collections (
     id VARCHAR(255) PRIMARY KEY DEFAULT generate_nft_id(),
-    creator_user_id UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     name VARCHAR(255) NOT NULL,
-    symbol VARCHAR(32),
+    symbol VARCHAR(255) NOT NULL,
     description TEXT,
-    royalty_percent NUMERIC(5,2) DEFAULT 0,
-    chain_family chain_family NOT NULL,
-    contract_address VARCHAR(255) NOT NULL,
-    metadata JSONB DEFAULT '{}'::jsonb,
+    image_url VARCHAR(255),
+    external_link VARCHAR(255),
+    seller_fee_basis_points INT,
+    fee_recipient VARCHAR(255),
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    metadata JSONB DEFAULT '{}'::jsonb,
+    CONSTRAINT unique_collection_name UNIQUE (name)
 );
+
+DROP TRIGGER IF EXISTS trg_nft_collections_updated_at ON nft_collections;
+CREATE TRIGGER trg_nft_collections_updated_at
+BEFORE UPDATE ON nft_collections
+FOR EACH ROW
+EXECUTE FUNCTION set_updated_at();
 
 CREATE TABLE IF NOT EXISTS nfts (
     id VARCHAR(255) PRIMARY KEY DEFAULT generate_nft_id(),
-    collection_id VARCHAR(255) NOT NULL REFERENCES nft_collections(id) ON DELETE CASCADE,
+    collection_id VARCHAR(255) REFERENCES nft_collections(id) ON DELETE CASCADE,
     token_id VARCHAR(255) NOT NULL,
-    owner_wallet_id VARCHAR(255) REFERENCES wallets(id) ON DELETE SET NULL,
-    rarity nft_rarity NOT NULL DEFAULT 'common',
+    name VARCHAR(255) NOT NULL,
+    description TEXT,
+    image_url VARCHAR(255),
+    external_url VARCHAR(255),
+    attributes JSONB,
+    rarity nft_rarity,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     metadata JSONB DEFAULT '{}'::jsonb,
-    minted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    CONSTRAINT uniq_collection_token UNIQUE (collection_id, token_id)
+    CONSTRAINT unique_nft_token UNIQUE (collection_id, token_id)
+);
+
+DROP TRIGGER IF EXISTS trg_nfts_updated_at ON nfts;
+CREATE TRIGGER trg_nfts_updated_at
+BEFORE UPDATE ON nfts
+FOR EACH ROW
+EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS nft_owners (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    nft_id VARCHAR(255) NOT NULL REFERENCES nfts(id) ON DELETE CASCADE,
+    owner_address VARCHAR(255) NOT NULL,
+    balance DECIMAL(38,18) NOT NULL DEFAULT 1,
+    acquired_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    metadata JSONB DEFAULT '{}'::jsonb,
+    CONSTRAINT unique_nft_owner UNIQUE (nft_id, owner_address)
+);
+
+DROP TRIGGER IF EXISTS trg_nft_owners_updated_at ON nft_owners;
+CREATE TRIGGER trg_nft_owners_updated_at
+BEFORE UPDATE ON nft_owners
+FOR EACH ROW
+EXECUTE FUNCTION set_updated_at();
+
+-- -----------------------------------------------------------------------------
+-- 6. DeFi Pools & Liquidity
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS defi_pools (
+    id VARCHAR(255) PRIMARY KEY DEFAULT generate_pool_id(),
+    name VARCHAR(255) NOT NULL,
+    description TEXT,
+    status pool_status NOT NULL DEFAULT 'active',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    metadata JSONB DEFAULT '{}'::jsonb,
+    CONSTRAINT unique_pool_name UNIQUE (name)
+);
+
+DROP TRIGGER IF EXISTS trg_defi_pools_updated_at ON defi_pools;
+CREATE TRIGGER trg_defi_pools_updated_at
+BEFORE UPDATE ON defi_pools
+FOR EACH ROW
+EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS pool_tokens (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    pool_id VARCHAR(255) NOT NULL REFERENCES defi_pools(id) ON DELETE CASCADE,
+    token_address VARCHAR(255) NOT NULL,
+    token_name VARCHAR(255) NOT NULL,
+    token_symbol VARCHAR(255) NOT NULL,
+    token_decimals INT NOT NULL,
+    weight DECIMAL(38,18) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    metadata JSONB DEFAULT '{}'::jsonb,
+    CONSTRAINT unique_pool_token UNIQUE (pool_id, token_address)
+);
+
+DROP TRIGGER IF EXISTS trg_pool_tokens_updated_at ON pool_tokens;
+CREATE TRIGGER trg_pool_tokens_updated_at
+BEFORE UPDATE ON pool_tokens
+FOR EACH ROW
+EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS pool_liquidity (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    pool_id VARCHAR(255) NOT NULL REFERENCES defi_pools(id) ON DELETE CASCADE,
+    provider_address VARCHAR(255) NOT NULL,
+    token_address VARCHAR(255) NOT NULL,
+    amount DECIMAL(38,18) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    metadata JSONB DEFAULT '{}'::jsonb,
+    CONSTRAINT unique_pool_liquidity UNIQUE (pool_id, provider_address, token_address)
+);
+
+DROP TRIGGER IF EXISTS trg_pool_liquidity_updated_at ON pool_liquidity;
+CREATE TRIGGER trg_pool_liquidity_updated_at
+BEFORE UPDATE ON pool_liquidity
+FOR EACH ROW
+EXECUTE FUNCTION set_updated_at();
+
+-- -----------------------------------------------------------------------------
+-- 7. Orders & Trading
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS orders (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    wallet_id VARCHAR(255) NOT NULL REFERENCES wallets(id) ON DELETE CASCADE,
+    order_type order_type NOT NULL,
+    order_side order_side NOT NULL,
+    status order_status NOT NULL DEFAULT 'open',
+    token_in VARCHAR(255) NOT NULL,
+    token_out VARCHAR(255) NOT NULL,
+    amount_in DECIMAL(38,18) NOT NULL,
+    amount_out DECIMAL(38,18),
+    price DECIMAL(38,18),
+    filled_amount DECIMAL(38,18) NOT NULL DEFAULT 0,
+    expires_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    metadata JSONB DEFAULT '{}'::jsonb
+);
+
+DROP TRIGGER IF EXISTS trg_orders_updated_at ON orders;
+CREATE TRIGGER trg_orders_updated_at
+BEFORE UPDATE ON orders
+FOR EACH ROW
+EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS order_fills (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    order_id UUID NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+    tx_id VARCHAR(255) NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+    filled_amount DECIMAL(38,18) NOT NULL,
+    price DECIMAL(38,18) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    metadata JSONB DEFAULT '{}'::jsonb
 );
 
 -- -----------------------------------------------------------------------------
--- 8. Token Balance Ledger (for ERC20‑like assets)
+-- 8. Lending & Borrowing
 -- -----------------------------------------------------------------------------
-CREATE TABLE IF NOT EXISTS token_balances (
+CREATE TABLE IF NOT EXISTS lending_positions (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     wallet_id VARCHAR(255) NOT NULL REFERENCES wallets(id) ON DELETE CASCADE,
     token_address VARCHAR(255) NOT NULL,
-    chain_family chain_family NOT NULL,
-    balance DECIMAL(38,18) NOT NULL DEFAULT 0,
+    action lending_action NOT NULL,
+    amount DECIMAL(38,18) NOT NULL,
+    status position_status NOT NULL DEFAULT 'active',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    PRIMARY KEY (wallet_id, token_address, chain_family)
+    metadata JSONB DEFAULT '{}'::jsonb
 );
 
--- Function to compute a wallet's balance for a given token by aggregating transactions.
-CREATE OR REPLACE FUNCTION compute_wallet_balance(p_wallet_id VARCHAR, p_token_address VARCHAR, p_chain chain_family)
-RETURNS DECIMAL AS $$
-DECLARE
-    net_amount DECIMAL(38,18);
-BEGIN
-    SELECT COALESCE(SUM(
-        CASE WHEN to_address = p_wallet_id THEN amount
-             WHEN from_address = p_wallet_id THEN -amount
-             ELSE 0 END
-    ), 0) INTO net_amount
-    FROM transactions
-    WHERE wallet_id = p_wallet_id
-      AND metadata->>'token_address' = p_token_address
-      AND metadata->>'chain_family' = p_chain::text
-      AND status = 'confirmed';
-    RETURN net_amount;
-END;
-$$ LANGUAGE plpgsql;
-
--- Trigger to keep token_balances in sync after a transaction is inserted or updated.
-CREATE OR REPLACE FUNCTION trg_update_token_balance() RETURNS TRIGGER AS $$
-DECLARE
-    token_addr VARCHAR;
-    chain_fam  chain_family;
-    delta      DECIMAL(38,18);
-BEGIN
-    IF TG_OP = 'INSERT' OR TG_OP = 'UPDATE' THEN
-        token_addr := NEW.metadata->>'token_address';
-        chain_fam  := (NEW.metadata->>'chain_family')::chain_family;
-        IF token_addr IS NOT NULL AND chain_fam IS NOT NULL THEN
-            -- Debit from sender
-            IF NEW.from_address IS NOT NULL THEN
-                UPDATE token_balances
-                SET balance = balance - NEW.amount,
-                    updated_at = NOW()
-                WHERE wallet_id = NEW.from_address
-                  AND token_address = token_addr
-                  AND chain_family = chain_fam;
-            END IF;
-            -- Credit to receiver
-            IF NEW.to_address IS NOT NULL THEN
-                INSERT INTO token_balances (wallet_id, token_address, chain_family, balance, updated_at)
-                VALUES (NEW.to_address, token_addr, chain_fam, NEW.amount, NOW())
-                ON CONFLICT (wallet_id, token_address, chain_family) DO UPDATE
-                SET balance = token_balances.balance + EXCLUDED.balance,
-                    updated_at = NOW();
-            END IF;
-        END IF;
-    END IF;
-    RETURN NEW;
-END;
-$$ LANGUAGE plpgsql;
-
-DROP TRIGGER IF EXISTS trg_token_balance ON transactions;
-CREATE TRIGGER trg_token_balance
-AFTER INSERT OR UPDATE ON transactions
-FOR EACH ROW EXECUTE FUNCTION trg_update_token_balance();
+DROP TRIGGER IF EXISTS trg_lending_positions_updated_at ON lending_positions;
+CREATE TRIGGER trg_lending_positions_updated_at
+BEFORE UPDATE ON lending_positions
+FOR EACH ROW
+EXECUTE FUNCTION set_updated_at();
 
 -- -----------------------------------------------------------------------------
--- 9. Governance Proposals & Voting
+-- 9. Governance & Proposals
 -- -----------------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS governance_proposals (
     id VARCHAR(255) PRIMARY KEY DEFAULT generate_proposal_id(),
-    creator_wallet_id VARCHAR(255) NOT NULL REFERENCES wallets(id) ON DELETE CASCADE,
     title VARCHAR(255) NOT NULL,
-    description TEXT,
+    description TEXT NOT NULL,
+    proposer_address VARCHAR(255) NOT NULL,
     status proposal_status NOT NULL DEFAULT 'draft',
-    start_block BIGINT,
-    end_block BIGINT,
-    metadata JSONB DEFAULT '{}'::jsonb,
+    start_time TIMESTAMPTZ NOT NULL,
+    end_time TIMESTAMPTZ NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    metadata JSONB DEFAULT '{}'::jsonb
 );
+
+DROP TRIGGER IF EXISTS trg_governance_proposals_updated_at ON governance_proposals;
+CREATE TRIGGER trg_governance_proposals_updated_at
+BEFORE UPDATE ON governance_proposals
+FOR EACH ROW
+EXECUTE FUNCTION set_updated_at();
 
 CREATE TABLE IF NOT EXISTS proposal_votes (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
     proposal_id VARCHAR(255) NOT NULL REFERENCES governance_proposals(id) ON DELETE CASCADE,
-    voter_wallet_id VARCHAR(255) NOT NULL REFERENCES wallets(id) ON DELETE CASCADE,
+    voter_address VARCHAR(255) NOT NULL,
     vote_power vote_power NOT NULL,
-    voting_power DECIMAL(38,18) NOT NULL,
-    voted_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    PRIMARY KEY (proposal_id, voter_wallet_id)
+    weight DECIMAL(38,18) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    metadata JSONB DEFAULT '{}'::jsonb,
+    CONSTRAINT unique_proposal_vote UNIQUE (proposal_id, voter_address)
 );
 
--- View: User wallet summary (balances + NFT count)
-CREATE OR REPLACE VIEW user_wallet_summary AS
+-- -----------------------------------------------------------------------------
+-- 10. Cross-Chain Bridging
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS cross_chain_bridges (
+    id VARCHAR(255) PRIMARY KEY DEFAULT generate_bridge_id(),
+    from_chain chain_family NOT NULL,
+    to_chain chain_family NOT NULL,
+    from_address VARCHAR(255) NOT NULL,
+    to_address VARCHAR(255) NOT NULL,
+    token_address VARCHAR(255) NOT NULL,
+    amount DECIMAL(38,18) NOT NULL,
+    status bridge_status NOT NULL DEFAULT 'initiated',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    metadata JSONB DEFAULT '{}'::jsonb
+);
+
+DROP TRIGGER IF EXISTS trg_cross_chain_bridges_updated_at ON cross_chain_bridges;
+CREATE TRIGGER trg_cross_chain_bridges_updated_at
+BEFORE UPDATE ON cross_chain_bridges
+FOR EACH ROW
+EXECUTE FUNCTION set_updated_at();
+
+-- -----------------------------------------------------------------------------
+-- 11. Auctions
+-- -----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS auctions (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    nft_id VARCHAR(255) NOT NULL REFERENCES nfts(id) ON DELETE CASCADE,
+    auction_type auction_type NOT NULL,
+    start_price DECIMAL(38,18) NOT NULL,
+    end_price DECIMAL(38,18),
+    duration INTERVAL NOT NULL,
+    start_time TIMESTAMPTZ NOT NULL,
+    end_time TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    metadata JSONB DEFAULT '{}'::jsonb
+);
+
+DROP TRIGGER IF EXISTS trg_auctions_updated_at ON auctions;
+CREATE TRIGGER trg_auctions_updated_at
+BEFORE UPDATE ON auctions
+FOR EACH ROW
+EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS auction_bids (
+    id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    auction_id UUID NOT NULL REFERENCES auctions(id) ON DELETE CASCADE,
+    bidder_address VARCHAR(255) NOT NULL,
+    amount DECIMAL(38,18) NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    metadata JSONB DEFAULT '{}'::jsonb
+);
+
+-- -----------------------------------------------------------------------------
+-- 12. Indexes for Performance Optimization
+-- -----------------------------------------------------------------------------
+CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
+CREATE INDEX IF NOT EXISTS idx_user_sessions_user_id ON user_sessions(user_id);
+CREATE INDEX IF NOT EXISTS idx_wallets_user_id ON wallets(user_id);
+CREATE INDEX IF NOT EXISTS idx_wallets_chain_family_address ON wallets(chain_family, address);
+CREATE INDEX IF NOT EXISTS idx_transactions_wallet_id ON transactions(wallet_id);
+CREATE INDEX IF NOT EXISTS idx_transactions_status ON transactions(status);
+CREATE INDEX IF NOT EXISTS idx_transactions_created_at ON transactions(created_at);
+CREATE INDEX IF NOT EXISTS idx_nft_collections_name ON nft_collections(name);
+CREATE INDEX IF NOT EXISTS idx_nfts_collection_id ON nfts(collection_id);
+CREATE INDEX IF NOT EXISTS idx_nfts_token_id ON nfts(token_id);
+CREATE INDEX IF NOT EXISTS idx_nft_owners_nft_id ON nft_owners(nft_id);
+CREATE INDEX IF NOT EXISTS idx_nft_owners_owner_address ON nft_owners(owner_address);
+CREATE INDEX IF NOT EXISTS idx_defi_pools_name ON defi_pools(name);
+CREATE INDEX IF NOT EXISTS idx_pool_tokens_pool_id ON pool_tokens(pool_id);
+CREATE INDEX IF NOT EXISTS idx_pool_tokens_token_address ON pool_tokens(token_address);
+CREATE INDEX IF NOT EXISTS idx_pool_liquidity_pool_id ON pool_liquidity(pool_id);
+CREATE INDEX IF NOT EXISTS idx_pool_liquidity_provider_address ON pool_liquidity(provider_address);
+CREATE INDEX IF NOT EXISTS idx_orders_wallet_id ON orders(wallet_id);
+CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
+CREATE INDEX IF NOT EXISTS idx_order_fills_order_id ON order_fills(order_id);
+CREATE INDEX IF NOT EXISTS idx_lending_positions_wallet_id ON lending_positions(wallet_id);
+CREATE INDEX IF NOT EXISTS idx_lending_positions_status ON lending_positions(status);
+CREATE INDEX IF NOT EXISTS idx_governance_proposals_status ON governance_proposals(status);
+CREATE INDEX IF NOT EXISTS idx_proposal_votes_proposal_id ON proposal_votes(proposal_id);
+CREATE INDEX IF NOT EXISTS idx_cross_chain_bridges_status ON cross_chain_bridges(status);
+CREATE INDEX IF NOT EXISTS idx_auctions_nft_id ON auctions(nft_id);
+CREATE INDEX IF NOT EXISTS idx_auction_bids_auction_id ON auction_bids(auction_id);
+
+-- -----------------------------------------------------------------------------
+-- 13. Views for Simplified Queries
+-- -----------------------------------------------------------------------------
+CREATE OR REPLACE VIEW user_wallets AS
 SELECT
     u.id AS user_id,
+    u.email,
+    u.full_name,
     w.id AS wallet_id,
     w.chain_family,
     w.address,
-    jsonb_object_agg(tb.token_address, tb.balance) AS token_balances,
-    COUNT(n.id) FILTER (WHERE n.owner_wallet_id = w.id) AS nft_count,
-    w.created_at,
-    w.updated_at
-FROM users u
-JOIN wallets w ON w.user_id = u.id
-LEFT JOIN token_balances tb ON tb.wallet_id = w.id
-LEFT JOIN nfts n ON n.owner_wallet_id = w.id
-GROUP BY u.id, w.id, w.chain_family, w.address, w.created_at, w.updated_at;
+    w.is_default
+FROM
+    users u
+JOIN
+    wallets w ON u.id = w.user_id;
 
--- -----------------------------------------------------------------------------
--- 10. Security & Auditing Enhancements
--- -----------------------------------------------------------------------------
--- Store immutable audit logs for critical changes.
-CREATE TABLE IF NOT EXISTS audit_logs (
-    id BIGSERIAL PRIMARY KEY,
-    table_name VARCHAR NOT NULL,
-    operation VARCHAR NOT NULL,
-    record_id VARCHAR NOT NULL,
-    changed_by UUID REFERENCES users(id),
-    changed_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    old_data JSONB,
-    new_data JSONB,
-    ip_address VARCHAR(45)
-);
+CREATE OR REPLACE VIEW wallet_transactions AS
+SELECT
+    w.id AS wallet_id,
+    w.chain_family,
+    w.address,
+    t.id AS transaction_id,
+    t.tx_hash,
+    t.tx_type,
+    t.status,
+    t.from_address,
+    t.to_address,
+    t.amount,
+    t.fee,
+    t.created_at
+FROM
+    wallets w
+JOIN
+    transactions t ON w.id = t.wallet_id;
 
--- Generic trigger function to log INSERT/UPDATE/DELETE.
-CREATE OR REPLACE FUNCTION log_audit() RETURNS TRIGGER AS $$
-DECLARE
-    v_user_id UUID := current_setting('app.current_user_id', true)::UUID;
-    v_ip VARCHAR := current_setting('app.current_ip', true);
-BEGIN
-    IF TG_OP = 'INSERT' THEN
-        INSERT INTO audit_logs(table_name, operation, record_id, changed_by, old_data, new_data, ip_address)
-        VALUES (TG_TABLE_NAME, TG_OP, NEW.id::text, v_user_id, NULL, to_jsonb(NEW), v_ip);
-        RETURN NEW;
-    ELSIF TG_OP = 'UPDATE' THEN
-        INSERT INTO audit_logs(table_name, operation, record_id, changed_by, old_data, new_data, ip_address)
-        VALUES (TG_TABLE_NAME, TG_OP, NEW.id::text, v_user_id, to_jsonb(OLD), to_jsonb(NEW), v_ip);
-        RETURN NEW;
-    ELSIF TG_OP = 'DELETE' THEN
-        INSERT INTO audit_logs(table_name, operation, record_id, changed_by, old_data, new_data, ip_address)
-        VALUES (TG_TABLE_NAME, TG_OP, OLD.id::text, v_user_id, to_jsonb(OLD), NULL, v_ip);
-        RETURN OLD;
-    END IF;
-END;
-$$ LANGUAGE plpgsql;
+CREATE OR REPLACE VIEW nft_collection_details AS
+SELECT
+    nc.id AS collection_id,
+    nc.name AS collection_name,
+    nc.symbol,
+    nc.description,
+    nc.image_url,
+    nc.external_link,
+    nc.seller_fee_basis_points,
+    nc.fee_recipient,
+    COUNT(n.id) AS total_nfts
+FROM
+    nft_collections nc
+LEFT JOIN
+    nfts n ON nc.id = n.collection_id
+GROUP BY
+    nc.id, nc.name, nc.symbol, nc.description, nc.image_url, nc.external_link, nc.seller_fee_basis_points, nc.fee_recipient;
 
--- Attach audit logging to critical tables.
-DO $$
-DECLARE
-    tbl TEXT;
-BEGIN
-    FOR tbl IN SELECT unnest(ARRAY['users','wallets','transactions','nft_collections','nfts','governance_proposals','proposal_votes']) LOOP
-        EXECUTE format('DROP TRIGGER IF EXISTS trg_audit_%I ON %I', tbl, tbl);
-        EXECUTE format('CREATE TRIGGER trg_audit_%I AFTER INSERT OR UPDATE OR DELETE ON %I FOR EACH ROW EXECUTE FUNCTION log_audit()', tbl, tbl);
-    END LOOP;
-END $$;
+CREATE OR REPLACE VIEW nft_owner_details AS
+SELECT
+    n.id AS nft_id,
+    n.name AS nft_name,
+    n.description AS nft_description,
+    n.image_url AS nft_image_url,
+    n.rarity,
+    nc.id AS collection_id,
+    nc.name AS collection_name,
+    no.owner_address,
+    no.balance,
+    no.acquired_at
+FROM
+    nfts n
+JOIN
+    nft_collections nc ON n.collection_id = nc.id
+JOIN
+    nft_owners no ON n.id = no.nft_id;
 
--- -----------------------------------------------------------------------------
--- End of Schema
--- -----------------------------------------------------------------------------
+CREATE OR REPLACE VIEW defi_pool_details AS
+SELECT
+    dp.id AS pool_id,
+    dp.name AS pool_name,
+    dp.description AS pool_description,
+    dp.status,
+    pt.token_address,
+    pt.token_name,
+    pt.token_symbol,
+    pt.token_decimals,
+    pt.weight
+FROM
+    defi_pools dp
+JOIN
+    pool_tokens pt ON dp.id = pt.pool_id;
+
+CREATE OR REPLACE VIEW pool_liquidity_details AS
+SELECT
+    dp.id AS pool_id,
+    dp.name AS pool_name,
+    pl.provider_address,
+    pl.token_address,
+    pl.amount,
+    pt.token_name,
+    pt.token_symbol,
+    pt.token_decimals
+FROM
+    defi_pools dp
+JOIN
+    pool_liquidity pl ON dp.id = pl.pool_id
+JOIN
+    pool_tokens pt ON dp.id = pt.pool_id AND pl.token_address = pt.token_address;
+
+CREATE OR REPLACE VIEW order_details AS
+SELECT
+    o.id AS order_id,
+    o.wallet_id,
+    o.order_type,
+    o.order_side,
+    o.status,
+    o.token_in,
+    o.token_out,
+    o.amount_in,
+    o.amount_out,
+    o.price,
+    o.filled_amount,
+    o.expires_at,
+    o.created_at,
+    w.address AS wallet_address
+FROM
+    orders o
+JOIN
+    wallets w ON o.wallet_id = w.id;
+
+CREATE OR REPLACE VIEW lending_position_details AS
+SELECT
+    lp.id AS position_id,
+    lp.wallet_id,
+    lp.token_address,
+    lp.action,
+    lp.amount,
+    lp.status,
+    lp.created_at,
+    w.address AS wallet_address
+FROM
+    lending_positions lp
+JOIN
+    wallets w ON lp.wallet_id = w.id;
+
+CREATE OR REPLACE VIEW governance_proposal_details AS
+SELECT
+    gp.id AS proposal_id,
+    gp.title,
+    gp.description,
+    gp.proposer_address,
+    gp.status,
+    gp.start_time,
+    gp.end_time,
+    gp.created_at,
+    COUNT(pv.id) AS total_votes,
+    SUM(CASE WHEN pv.vote_power = 'yes' THEN pv.weight ELSE 0 END) AS yes_votes,
+    SUM(CASE WHEN pv.vote_power = 'no' THEN pv.weight ELSE 0 END) AS no_votes,
+    SUM(CASE WHEN pv.vote_power = 'abstain' THEN pv.weight ELSE 0 END) AS abstain_votes
+FROM
+    governance_proposals gp
+LEFT JOIN
+    proposal_votes pv ON gp.id = pv.proposal_id
+GROUP BY
+    gp.id, gp.title, gp.description, gp.proposer_address, gp.status, gp.start_time, gp.end_time, gp.created_at;
+
+CREATE OR REPLACE VIEW cross_chain_bridge_details AS
+SELECT
+    ccb.id AS bridge_id,
+    ccb.from_chain,
+    ccb.to_chain,
+    ccb.from_address,
+    ccb.to_address,
+    ccb.token_address,
+    ccb.amount,
+    ccb.status,
+    ccb.created_at
+FROM
+    cross_chain_bridges ccb;
+
+CREATE OR REPLACE VIEW auction_details AS
+SELECT
+    a.id AS auction_id,
+    a.nft_id,
+    a.auction_type,
+    a.start_price,
+    a.end_price,
+    a.duration,
+    a.start_time,
+    a.end_time,
+    a.created_at,
+    n.name AS nft_name,
+    n.description AS nft_description,
+    n.image_url AS nft_image_url,
+    nc.id AS collection_id,
+    nc.name AS collection_name
+FROM
+    auctions a
+JOIN
+    nfts n ON a.nft_id = n.id
+JOIN
+    nft_collections nc ON n.collection_id = nc.id;
+
+CREATE OR REPLACE VIEW auction_bid_details AS
+SELECT
+    ab.id AS bid_id,
+    ab.auction_id,
+    ab.bidder_address,
+    ab.amount,
+    ab.created_at,
+    a.nft_id,
+    a.auction_type,
+    a.start_time,
+    a.end_time,
+    n.name AS nft_name,
+    n.description AS nft_description,
+    n.image_url AS nft_image_url,
+    nc.id AS collection_id,
+    nc.name AS collection_name
+FROM
+    auction_bids ab
+JOIN
+    auctions a ON ab.auction_id = a.id
+JOIN
+    nfts n ON a.nft_id = n.id
+JOIN
+    nft_collections nc ON n.collection_id = nc.id;
