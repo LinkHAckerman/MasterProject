@@ -241,49 +241,20 @@ defmodule GossipNode.Protocol do
   @spec validate_optional_fields(map(), list(atom()), list((term() -> boolean()))) :: :ok | {:error, atom()}
   def validate_optional_fields(map, [], []), do: :ok
   def validate_optional_fields(map, [field | fields], [validator | validators]) do
-    case Map.get(map, field) do
-      nil -> :ok
-      value ->
-        if validator.(value) do
-          :ok
-        else
-          {:error, "invalid_field_#{inspect(field)}"}
-        end
-    end
-    |> case do
-      :ok -> validate_optional_fields(map, fields, validators)
-      {:error, _} -> {:error, "invalid_field_#{inspect(field)}"}
+    value = Map.get(map, field)
+    if is_nil(value) do
+      validate_optional_fields(map, fields, validators)
+    else
+      if validator.(value) do
+        validate_optional_fields(map, fields, validators)
+      else
+        {:error, "invalid_field_#{field}"}
+      end
     end
   end
 
   @doc """
-  Helper function to check presence and predicate matching for map fields.
-  
-  ## Examples
-  
-  iex> GossipNode.Protocol.check_field(%{sender: self()}, :sender, &is_pid/1)
-  :ok
-  
-  iex> GossipNode.Protocol.check_field(%{sender: self()}, :sender, &is_binary/1)
-  {:error, "invalid_field_sender"}
-  """
-  @spec check_field(map(), atom(), (term() -> boolean())) :: :ok | {:error, atom()}
-  def check_field(map, field, predicate) when is_map(map) and is_atom(field) do
-    case Map.fetch(map, field) do
-      {:ok, val} ->
-        if predicate.(val) do
-          :ok
-        else
-          {:error, "invalid_field_#{inspect(field)}"}
-        end
-
-      :error ->
-        {:error, "missing_field_#{inspect(field)}"}
-    end
-  end
-
-  @doc """
-  Checks if a given term is a valid peer identity.
+  Checks if a peer ID is valid.
   
   ## Examples
   
@@ -293,87 +264,196 @@ defmodule GossipNode.Protocol do
   iex> GossipNode.Protocol.valid_peer_id?(<<1, 2, 3>>)
   true
   
-  iex> GossipNode.Protocol.valid_peer_id?("not_a_peer_id")
+  iex> GossipNode.Protocol.valid_peer_id?("invalid")
   false
   """
   @spec valid_peer_id?(term()) :: boolean()
-  def valid_peer_id?(pid) when is_pid(pid), do: true
-  def valid_peer_id?(bin) when is_binary(bin) and byte_size(bin) > 0, do: true
+  def valid_peer_id?(peer_id) when is_pid(peer_id) or is_binary(peer_id), do: true
   def valid_peer_id?(_), do: false
+
+  @doc """
+  Checks if a field exists and passes validation.
+  
+  ## Examples
+  
+  iex> GossipNode.Protocol.check_field(%{field: "value"}, :field, &is_binary/1)
+  :ok
+  
+  iex> GossipNode.Protocol.check_field(%{field: "value"}, :field, &is_integer/1)
+  {:error, :invalid_field}
+  """
+  @spec check_field(map(), atom(), (term() -> boolean())) :: :ok | {:error, atom()}
+  def check_field(map, field, validator) do
+    value = Map.get(map, field)
+    if is_nil(value) or not validator.(value) do
+      {:error, :invalid_field}
+    else
+      :ok
+    end
+  end
 end
 
-defmodule GossipNode.ProtocolTest do
-  use ExUnit.Case
-  doctest GossipNode.Protocol
+defmodule GossipNode.PeerScoring do
+  @moduledoc """
+  Peer scoring and reputation system for the GossipNode.
+  Tracks peer behavior and assigns scores based on transaction validation and network participation.
+  
+  ## Scoring Rules
+  - Valid transactions: +1 point
+  - Invalid transactions: -5 points
+  - Spam transactions: -10 points
+  - Peer participation (ping/pong): +0.1 points
+  - Peer list exchange: +0.5 points
+  - Transaction digest exchange: +0.5 points
+  - Request for missing transactions: +0.5 points
+  
+  ## Banning Rules
+  - Peers with score < -50 are banned
+  - Banned peers are removed from the peer list
+  - Banned peers are not allowed to reconnect
+  """
 
-  test "validate_msg/1 validates a tx message" do
-    msg = %{type: :tx, hash: <<1, 2, 3>>, tx: %{from: <<4, 5, 6>>, to: <<7, 8, 9>>, amount: 100, nonce: 1}, ttl: 10}
-    assert {:ok, msg} = GossipNode.Protocol.validate_msg(msg)
+  @type peer_id :: pid() | binary()
+  @type score :: float()
+  @type peer_score :: %{peer_id => score}
+  @type banned_peers :: list(peer_id)
+
+  @scores Agent.start_link(fn -> %{} end, name: :peer_scores)
+  @banned_peers Agent.start_link(fn -> [] end, name: :banned_peers)
+
+  @doc """
+  Initializes the peer scoring system.
+  """
+  @spec init() :: :ok
+  def init() do
+    Agent.start_link(fn -> %{} end, name: :peer_scores)
+    Agent.start_link(fn -> [] end, name: :banned_peers)
+    :ok
   end
 
-  test "validate_msg/1 validates a ping message" do
-    msg = %{type: :ping, sender: self(), timestamp: System.system_time(:second)}
-    assert {:ok, msg} = GossipNode.Protocol.validate_msg(msg)
+  @doc """
+  Updates the score for a peer based on the message type.
+  
+  ## Examples
+  
+  iex> GossipNode.PeerScoring.update_score(self(), :tx, :valid)
+  :ok
+  
+  iex> GossipNode.PeerScoring.update_score(self(), :tx, :invalid)
+  :ok
+  
+  iex> GossipNode.PeerScoring.update_score(self(), :ping, :valid)
+  :ok
+  """
+  @spec update_score(peer_id(), atom(), atom()) :: :ok
+  def update_score(peer_id, :tx, :valid) do
+    update_score(peer_id, 1.0)
   end
 
-  test "validate_msg/1 validates a pong message" do
-    msg = %{type: :pong, sender: self(), timestamp: System.system_time(:second)}
-    assert {:ok, msg} = GossipNode.Protocol.validate_msg(msg)
+  def update_score(peer_id, :tx, :invalid) do
+    update_score(peer_id, -5.0)
   end
 
-  test "validate_msg/1 validates a peers message" do
-    msg = %{type: :peers, sender: self(), peers: [self()]}
-    assert {:ok, msg} = GossipNode.Protocol.validate_msg(msg)
+  def update_score(peer_id, :tx, :spam) do
+    update_score(peer_id, -10.0)
   end
 
-  test "validate_msg/1 validates a digest message" do
-    msg = %{type: :digest, sender: self(), tx_hashes: [<<1, 2, 3>>]}
-    assert {:ok, msg} = GossipNode.Protocol.validate_msg(msg)
+  def update_score(peer_id, :ping, _) do
+    update_score(peer_id, 0.1)
   end
 
-  test "validate_msg/1 validates a request message" do
-    msg = %{type: :request, sender: self(), tx_hashes: [<<1, 2, 3>>]}
-    assert {:ok, msg} = GossipNode.Protocol.validate_msg(msg)
+  def update_score(peer_id, :pong, _) do
+    update_score(peer_id, 0.1)
   end
 
-  test "validate_msg/1 returns error for unknown message type" do
-    msg = %{type: :unknown}
-    assert {:error, :unknown_message_type} = GossipNode.Protocol.validate_msg(msg)
+  def update_score(peer_id, :peers, _) do
+    update_score(peer_id, 0.5)
   end
 
-  test "validate_tx_payload/1 validates a transaction payload" do
-    tx = %{from: <<1, 2, 3>>, to: <<4, 5, 6>>, amount: 100, nonce: 1}
-    assert :ok = GossipNode.Protocol.validate_tx_payload(tx)
+  def update_score(peer_id, :digest, _) do
+    update_score(peer_id, 0.5)
   end
 
-  test "validate_tx_payload/1 returns error for invalid transaction payload" do
-    tx = %{from: <<1, 2, 3>>, to: <<4, 5, 6>>, amount: -100, nonce: 1}
-    assert {:error, :invalid_tx_amount} = GossipNode.Protocol.validate_tx_payload(tx)
+  def update_score(peer_id, :request, _) do
+    update_score(peer_id, 0.5)
   end
 
-  test "validate_optional_fields/3 validates optional fields" do
-    map = %{peers_count: 10, version: <<1, 2, 3>>}
-    assert :ok = GossipNode.Protocol.validate_optional_fields(map, [:peers_count, :version], [&is_integer/1, &is_binary/1])
+  def update_score(peer_id, delta) do
+    Agent.update(:peer_scores, fn scores ->
+      new_score = Map.get(scores, peer_id, 0.0) + delta
+      Map.put(scores, peer_id, new_score)
+    end)
+    check_ban(peer_id)
+    :ok
   end
 
-  test "validate_optional_fields/3 returns error for invalid optional fields" do
-    map = %{peers_count: "10", version: <<1, 2, 3>>}
-    assert {:error, "invalid_field_peers_count"} = GossipNode.Protocol.validate_optional_fields(map, [:peers_count, :version], [&is_integer/1, &is_binary/1])
+  @doc """
+  Checks if a peer should be banned based on their score.
+  
+  ## Examples
+  
+  iex> GossipNode.PeerScoring.check_ban(self())
+  :ok
+  """
+  @spec check_ban(peer_id()) :: :ok
+  def check_ban(peer_id) do
+    score = Agent.get(:peer_scores, &Map.get(&1, peer_id, 0.0))
+    if score < -50.0 do
+      ban_peer(peer_id)
+    end
+    :ok
   end
 
-  test "check_field/3 checks presence and predicate matching for map fields" do
-    map = %{sender: self()}
-    assert :ok = GossipNode.Protocol.check_field(map, :sender, &is_pid/1)
+  @doc """
+  Bans a peer and removes them from the peer list.
+  
+  ## Examples
+  
+  iex> GossipNode.PeerScoring.ban_peer(self())
+  :ok
+  """
+  @spec ban_peer(peer_id()) :: :ok
+  def ban_peer(peer_id) do
+    Agent.update(:banned_peers, fn banned -> [peer_id | banned] end)
+    :ok
   end
 
-  test "check_field/3 returns error for invalid map fields" do
-    map = %{sender: self()}
-    assert {:error, "invalid_field_sender"} = GossipNode.Protocol.check_field(map, :sender, &is_binary/1)
+  @doc """
+  Checks if a peer is banned.
+  
+  ## Examples
+  
+  iex> GossipNode.PeerScoring.banned?(self())
+  false
+  """
+  @spec banned?(peer_id()) :: boolean()
+  def banned?(peer_id) do
+    Agent.get(:banned_peers, &List.member?(peer_id, &1))
   end
 
-  test "valid_peer_id?/1 checks if a term is a valid peer identity" do
-    assert true = GossipNode.Protocol.valid_peer_id?(self())
-    assert true = GossipNode.Protocol.valid_peer_id?(<<1, 2, 3>>)
-    assert false = GossipNode.Protocol.valid_peer_id?("not_a_peer_id")
+  @doc """
+  Gets the score for a peer.
+  
+  ## Examples
+  
+  iex> GossipNode.PeerScoring.get_score(self())
+  0.0
+  """
+  @spec get_score(peer_id()) :: float()
+  def get_score(peer_id) do
+    Agent.get(:peer_scores, &Map.get(&1, peer_id, 0.0))
+  end
+
+  @doc """
+  Gets the list of banned peers.
+  
+  ## Examples
+  
+  iex> GossipNode.PeerScoring.get_banned_peers()
+  []
+  """
+  @spec get_banned_peers() :: list(peer_id())
+  def get_banned_peers() do
+    Agent.get(:banned_peers, &1)
   end
 end

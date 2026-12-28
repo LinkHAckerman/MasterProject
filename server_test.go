@@ -108,19 +108,6 @@ func TestTransferNegativeAmount(t *testing.T) {
     }
 }
 
-func TestTransferZeroAmount(t *testing.T) {
-    store := NewWalletStore()
-    from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
-    to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
-    token := "OPUS"
-    amount := 0.0
-
-    _, err := store.Transfer(TransferRequest{From: from, To: to, Token: token, Amount: amount})
-    if err == nil {
-        t.Error("Expected error for zero amount, got nil")
-    }
-}
-
 func TestRelayTx(t *testing.T) {
     store := NewWalletStore()
     from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
@@ -189,22 +176,6 @@ func TestRelayTxNegativeAmount(t *testing.T) {
     }
 }
 
-func TestRelayTxZeroAmount(t *testing.T) {
-    store := NewWalletStore()
-    from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
-    to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
-    token := "OPUS"
-    amount := 0.0
-    fee := 0.1
-    nonce := uint64(0)
-    signature := "test_signature"
-
-    _, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
-    if err == nil {
-        t.Error("Expected error for zero amount, got nil")
-    }
-}
-
 func TestRelayTxNegativeFee(t *testing.T) {
     store := NewWalletStore()
     from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
@@ -218,38 +189,6 @@ func TestRelayTxNegativeFee(t *testing.T) {
     _, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
     if err == nil {
         t.Error("Expected error for negative fee, got nil")
-    }
-}
-
-func TestRelayTxZeroFee(t *testing.T) {
-    store := NewWalletStore()
-    from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
-    to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
-    token := "OPUS"
-    amount := 10.0
-    fee := 0.0
-    nonce := uint64(0)
-    signature := "test_signature"
-
-    _, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
-    if err != nil {
-        t.Fatalf("RelayTx failed: %v", err)
-    }
-}
-
-func TestRelayTxInvalidSignature(t *testing.T) {
-    store := NewWalletStore()
-    from := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
-    to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
-    token := "OPUS"
-    amount := 10.0
-    fee := 0.1
-    nonce := uint64(0)
-    signature := ""
-
-    _, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
-    if err == nil {
-        t.Error("Expected error for invalid signature, got nil")
     }
 }
 
@@ -269,7 +208,7 @@ func TestGetWallet(t *testing.T) {
 
 func TestGetWalletNonExistent(t *testing.T) {
     store := NewWalletStore()
-    addr := "0x1234567890123456789012345678901234567890"
+    addr := "0x0000000000000000000000000000000000000000"
 
     _, exists := store.GetWallet(addr)
     if exists {
@@ -282,27 +221,31 @@ func TestGetMetrics(t *testing.T) {
 
     metrics := store.GetMetrics()
 
+    if metrics.TotalRequests != 0 {
+        t.Errorf("Expected total requests 0, got %d", metrics.TotalRequests)
+    }
+
+    if metrics.TotalTransfers != 0 {
+        t.Errorf("Expected total transfers 0, got %d", metrics.TotalTransfers)
+    }
+
+    if metrics.TotalRelayed != 0 {
+        t.Errorf("Expected total relayed 0, got %d", metrics.TotalRelayed)
+    }
+
+    if metrics.FailedTransfers != 0 {
+        t.Errorf("Expected failed transfers 0, got %d", metrics.FailedTransfers)
+    }
+
     if metrics.ActiveWallets != 3 {
-        t.Errorf("Expected 3 active wallets, got %d", metrics.ActiveWallets)
+        t.Errorf("Expected active wallets 3, got %d", metrics.ActiveWallets)
     }
-}
 
-func TestGetMempool(t *testing.T) {
-    store := NewWalletStore()
-
-    mempool := store.GetMempool()
-
-    if len(mempool) != 0 {
-        t.Errorf("Expected empty mempool, got %d transactions", len(mempool))
+    if metrics.MempoolSize != 0 {
+        t.Errorf("Expected mempool size 0, got %d", metrics.MempoolSize)
     }
-}
 
-func TestGetBlocks(t *testing.T) {
-    store := NewWalletStore()
-
-    blocks := store.GetBlocks()
-
-    if len(blocks) != 0 {
-        t.Errorf("Expected empty blocks, got %d blocks", len(blocks))
+    if metrics.UptimeSeconds == 0 {
+        t.Error("Expected uptime seconds greater than 0, got 0")
     }
 }

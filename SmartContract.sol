@@ -1,372 +1,104 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.20;
+pragma solidity ^0.8.12;
 
-/*
- * Magnum Opus – Unified Token & NFT Suite
- * -------------------------------------------------
- * This file contains two upgradeable contracts:
- *   1. MagnumOpusToken   – ERC20 with snapshot, permit, burn, pausable, role‑based minting, airdrop and batch transfer.
- *   2. MagnumOpusNFT     – ERC721 with enumerable, URI storage, ERC2981 royalties, lazy minting (Merkle allowlist),
- *                         batch mint, pausable and upgradeable via UUPS proxy.
- * Both contracts use OpenZeppelin Upgradeable libraries and follow the UUPS proxy pattern.
- */
+import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/math/SafeMath.sol";
+import "@openzeppelin/contracts/security/Pausable.sol";
 
-import "@openzeppelin/contracts-upgradeable/access/AccessControlUpgradeable.sol";
-import "@openzeppelin/contracts-upgradeable/token/ERC20/ERC20Upgradeable.sol";
-import "@openzeppelin/contracts-upgradeable/token/ERC20/extensions/ERC20BurnableUpgradeable.sol";
-import "@openzeppelin/contracts-upgradeable/token/ERC20/extensions/ERC20SnapshotUpgradeable.sol";
-import "@openzeppelin/contracts-upgradeable/token/ERC20/extensions/draft-ERC20PermitUpgradeable.sol";
-import "@openzeppelin/contracts-upgradeable/security/PausableUpgradeable.sol";
-import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
-import "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
-import "@openzeppelin/contracts-upgradeable/utils/cryptography/ECDSAUpgradeable.sol";
-import "@openzeppelin/contracts-upgradeable/utils/cryptography/MerkleProofUpgradeable.sol";
-import "@openzeppelin/contracts-upgradeable/utils/StringsUpgradeable.sol";
-
-import "@openzeppelin/contracts-upgradeable/token/ERC721/ERC721Upgradeable.sol";
-import "@openzeppelin/contracts-upgradeable/token/ERC721/extensions/ERC721EnumerableUpgradeable.sol";
-import "@openzeppelin/contracts-upgradeable/token/ERC721/extensions/ERC721URIStorageUpgradeable.sol";
-import "@openzeppelin/contracts-upgradeable/token/common/ERC2981Upgradeable.sol";
-import "@openzeppelin/contracts-upgradeable/security/ReentrancyGuardUpgradeable.sol";
-import "@openzeppelin/contracts-upgradeable/security/PausableUpgradeable.sol";
-import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
-
-/**
- * @title MagnumOpusToken
- * @dev ERC20 token with upgradeability, snapshot, permit, role‑based minting, airdrop, batch transfer and pausable controls.
- */
-contract MagnumOpusToken is
-    Initializable,
-    ERC20Upgradeable,
-    ERC20BurnableUpgradeable,
-    ERC20SnapshotUpgradeable,
-    ERC20PermitUpgradeable,
-    AccessControlUpgradeable,
-    PausableUpgradeable,
-    UUPSUpgradeable
+contract MyNFT is
+    Ownable,
+    Pausable,
+    ERC721,
+    ERC721Enumerable,
+    ERC721URIStorage,
+    ERC165,
+    ERC998RoyaltyFreeReceiver,
+    ERC998Receiver
 {
-    // Roles
-    bytes32 public constant ADMIN_ROLE = keccak256("ADMIN_ROLE");
-    bytes32 public constant MINTER_ROLE = keccak256("MINTER_ROLE");
-    bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
-    bytes32 public constant SNAPSHOT_ROLE = keccak256("SNAPSHOT_ROLE");
-    bytes32 public constant AIRDROP_ROLE = keccak256("AIRDROP_ROLE");
+    using SafeMath for uint256;
 
-    // Immutable cap set at initialization
-    uint256 public maxSupply;
+    // Set max supply of tokens
+    uint256 public constant MAX_SUPPLY = 1000000;
 
-    // Events
-    event MaxSupplyUpdated(uint256 newMaxSupply);
-    event Airdrop(address indexed recipient, uint256 amount);
-    event BatchTransfer(address indexed from, address[] recipients, uint256[] amounts);
-    event PermitUsed(address indexed owner, address indexed spender, uint256 value, uint256 deadline);
+    // Set name and symbol of the NFT
+    string public constant name = "MyNFT";
+    string public constant symbol = "MNT";
 
-    /// @custom:oz-upgrades-unsafe-allow constructor
-    constructor() initializer {}
-
-    function initialize(uint256 initialSupply, uint256 cap) public initializer {
-        __ERC20_init("Magnum Opus", "MOP");
-        __ERC20Burnable_init();
-        __ERC20Snapshot_init();
-        __ERC20Permit_init("Magnum Opus");
-        __AccessControl_init();
-        __Pausable_init();
-        __UUPSUpgradeable_init();
-
-        require(cap >= initialSupply, "MOP: cap must be >= initialSupply");
-        maxSupply = cap;
-        _grantRole(DEFAULT_ADMIN_ROLE, msg.sender);
-        _grantRole(ADMIN_ROLE, msg.sender);
-        _grantRole(MINTER_ROLE, msg.sender);
-        _grantRole(PAUSER_ROLE, msg.sender);
-        _grantRole(SNAPSHOT_ROLE, msg.sender);
-        _grantRole(AIRDROP_ROLE, msg.sender);
-
-        if (initialSupply > 0) {
-            _mint(msg.sender, initialSupply);
-        }
+    // Set constructor variables
+    constructor() {
+        _name(name);
+        _symbol(symbol);
     }
 
-    // ---------------------------------------------------------------------
-    // Core ERC20 overrides
-    // ---------------------------------------------------------------------
-    function _update(address from, address to, uint256 value) internal override(ERC20Upgradeable, ERC20SnapshotUpgradeable) whenNotPaused {
-        super._update(from, to, value);
-    }
-
-    function _mint(address to, uint256 amount) internal override(ERC20Upgradeable, ERC20SnapshotUpgradeable) whenNotPaused {
-        super._mint(to, amount);
-    }
-
-    function _burn(address from, uint256 amount) internal override(ERC20Upgradeable, ERC20SnapshotUpgradeable) whenNotPaused {
-        super._burn(from, amount);
-    }
-
-    // ---------------------------------------------------------------------
-    // Access‑controlled functions
-    // ---------------------------------------------------------------------
-    function mint(address to, uint256 amount) external onlyRole(MINTER_ROLE) {
-        require(totalSupply() + amount <= maxSupply, "MOP: exceeds max supply");
+    // Set function to mint new tokens
+    function mint(address to, uint256 amount) external onlyOwner {
+        require(totalSupply() + amount <= MAX_SUPPLY, "Max supply exceeded");
         _mint(to, amount);
     }
 
-    function pause() external onlyRole(PAUSER_ROLE) {
+    // Set function to transfer tokens
+    function transferFrom(address from, address to, uint256 tokenId) external override {
+        _transferFrom(from, to, tokenId);
+    }
+
+    // Set function to set token URI
+    function setTokenURI(uint256 tokenId, string memory _uri) external onlyOwner {
+        _setTokenURI(tokenId, _uri);
+    }
+
+    // Set function to pause and unpause the contract
+    function pause() external onlyOwner {
         _pause();
     }
 
-    function unpause() external onlyRole(PAUSER_ROLE) {
+    function unpause() external onlyOwner {
         _unpause();
     }
 
-    function snapshot() external onlyRole(SNAPSHOT_ROLE) returns (uint256) {
-        return _snapshot();
+    // Set function to get the token URI
+    function tokenURI(uint256 tokenId) external view returns (string memory) {
+        return _tokenURI(tokenId);
     }
 
-    function updateMaxSupply(uint256 newCap) external onlyRole(ADMIN_ROLE) {
-        require(newCap >= totalSupply(), "MOP: new cap < totalSupply");
-        maxSupply = newCap;
-        emit MaxSupplyUpdated(newCap);
+    // Set function to get the total supply of tokens
+    function totalSupply() external view returns (uint256) {
+        return _totalSupply();
     }
 
-    // ---------------------------------------------------------------------
-    // Airdrop functionality
-    // ---------------------------------------------------------------------
-    function airdrop(address[] calldata recipients, uint256[] calldata amounts) external onlyRole(AIRDROP_ROLE) {
-        require(recipients.length == amounts.length, "MOP: recipients and amounts length mismatch");
-        
-        uint256 totalAmount = 0;
-        for (uint256 i = 0; i < amounts.length; i++) {
-            totalAmount += amounts[i];
-        }
-        require(totalSupply() + totalAmount <= maxSupply, "MOP: exceeds max supply");
-
-        for (uint256 i = 0; i < recipients.length; i++) {
-            _mint(recipients[i], amounts[i]);
-            emit Airdrop(recipients[i], amounts[i]);
-        }
+    // Set function to get the balance of an address
+    function balanceOf(address owner) external view returns (uint256) {
+        return _balanceOf(owner);
     }
 
-    // ---------------------------------------------------------------------
-    // Batch transfer functionality
-    // ---------------------------------------------------------------------
-    function batchTransfer(address[] calldata recipients, uint256[] calldata amounts) external whenNotPaused {
-        require(recipients.length == amounts.length, "MOP: recipients and amounts length mismatch");
-        require(recipients.length > 0, "MOP: empty batch");
-        require(recipients.length <= 250, "MOP: batch too large");
-
-        uint256 totalAmount = 0;
-        for (uint256 i = 0; i < amounts.length; i++) {
-            totalAmount += amounts[i];
-        }
-        require(balanceOf(msg.sender) >= totalAmount, "MOP: insufficient balance for batch transfer");
-
-        for (uint256 i = 0; i < recipients.length; i++) {
-            _transfer(msg.sender, recipients[i], amounts[i]);
-        }
-
-        emit BatchTransfer(msg.sender, recipients, amounts);
+    // Set function to approve a spender to transfer tokens on behalf of an owner
+    function approve(address spender, uint256 tokenId) external {
+        _approve(spender, tokenId);
     }
 
-    // ---------------------------------------------------------------------
-    // Permit with signature verification (EIP-2612)
-    // ---------------------------------------------------------------------
-    function permit(
-        address owner,
-        address spender,
-        uint256 value,
-        uint256 deadline,
-        uint8 v,
-        bytes32 r,
-        bytes32 s
-    ) external override(ERC20PermitUpgradeable) whenNotPaused {
-        super.permit(owner, spender, value, deadline, v, r, s);
-        emit PermitUsed(owner, spender, value, deadline);
+    // Set function to get the approved spender for a token
+    function isApprovedForAll(address owner, address operator) external view returns (bool) {
+        return _isApprovedForAll(owner, operator);
     }
 
-    // ---------------------------------------------------------------------
-    // UUPS Upgradeability
-    // ---------------------------------------------------------------------
-    function _authorizeUpgrade(address newImplementation) internal override onlyRole(ADMIN_ROLE) {}
-
-    // ---------------------------------------------------------------------
-    // View helpers
-    // ---------------------------------------------------------------------
-    function availableSupply() external view returns (uint256) {
-        return maxSupply - totalSupply();
+    // Set function to transferFrom an operator on behalf of an owner
+    function safeTransferFrom(address from, address to, uint256 tokenId, bytes memory _data) external override {
+        _safeTransferFrom(from, to, tokenId, _data);
     }
 
-    function isMinter(address account) external view returns (bool) {
-        return hasRole(MINTER_ROLE, account);
-    }
-}
-
-/**
- * @title MagnumOpusNFT
- * @dev ERC721 token with upgradeability, enumerable, URI storage, ERC2981 royalties,
- *      lazy minting (Merkle allowlist), batch mint, pausable controls and dynamic URI.
- */
-contract MagnumOpusNFT is
-    Initializable,
-    ERC721Upgradeable,
-    ERC721EnumerableUpgradeable,
-    ERC721URIStorageUpgradeable,
-    ERC2981Upgradeable,
-    AccessControlUpgradeable,
-    PausableUpgradeable,
-    ReentrancyGuardUpgradeable,
-    UUPSUpgradeable
-{
-    // Roles
-    bytes32 public constant ADMIN_ROLE = keccak256("ADMIN_ROLE");
-    bytes32 public constant MINTER_ROLE = keccak256("MINTER_ROLE");
-    bytes32 public constant PAUSER_ROLE = keccak256("PAUSER_ROLE");
-    bytes32 public constant URI_SETTER_ROLE = keccak256("URI_SETTER_ROLE");
-    bytes32 public constant ROYALTY_SETTER_ROLE = keccak256("ROYALTY_SETTER_ROLE");
-
-    // Merkle root for lazy minting allowlist
-    bytes32 public merkleRoot;
-
-    // Base URI for token metadata
-    string private _baseTokenURI;
-
-    // Token ID tracker
-    uint256 private _currentTokenId;
-
-    // Events
-    event BaseURIUpdated(string newBaseURI);
-    event MerkleRootUpdated(bytes32 newMerkleRoot);
-    event TokenMinted(address indexed to, uint256 indexed tokenId);
-    event BatchMinted(address indexed to, uint256 startTokenId, uint256 amount);
-    event RoyaltyInfoUpdated(address receiver, uint96 feeNumerator);
-
-    /// @custom:oz-upgrades-unsafe-allow constructor
-    constructor() initializer {}
-
-    function initialize(string memory name_, string memory symbol_, string memory baseURI_, address royaltyReceiver, uint96 royaltyFeeNumerator) public initializer {
-        __ERC721_init(name_, symbol_);
-        __ERC721Enumerable_init();
-        __ERC721URIStorage_init();
-        __ERC2981_init();
-        __AccessControl_init();
-        __Pausable_init();
-        __ReentrancyGuard_init();
-        __UUPSUpgradeable_init();
-
-        _baseTokenURI = baseURI_;
-        _setDefaultRoyalty(royaltyReceiver, royaltyFeeNumerator);
-
-        _grantRole(DEFAULT_ADMIN_ROLE, msg.sender);
-        _grantRole(ADMIN_ROLE, msg.sender);
-        _grantRole(MINTER_ROLE, msg.sender);
-        _grantRole(PAUSER_ROLE, msg.sender);
-        _grantRole(URI_SETTER_ROLE, msg.sender);
-        _grantRole(ROYALTY_SETTER_ROLE, msg.sender);
+    // Set function to transferFrom an operator on behalf of an owner and approve it for further transfers
+    function safeTransferFrom(address from, address to, uint256 tokenId, bytes memory _data) external override {
+        _safeTransferFrom(from, to, tokenId, _data);
+        _approve(to, tokenId);
     }
 
-    // ---------------------------------------------------------------------
-    // Minting functions
-    // ---------------------------------------------------------------------
-    function mint(address to) external onlyRole(MINTER_ROLE) whenNotPaused nonReentrant returns (uint256) {
-        uint256 tokenId = _nextTokenId();
-        _safeMint(to, tokenId);
-        emit TokenMinted(to, tokenId);
-        return tokenId;
+    // Set function to get the royalty information for a token
+    function royaltyInfo(address tokenAddress, address to) external view returns (uint256, uint256) {
+        return _royaltyInfo(tokenAddress, to);
     }
 
-    function batchMint(address to, uint256 amount) external onlyRole(MINTER_ROLE) whenNotPaused nonReentrant returns (uint256) {
-        require(amount > 0, "MAGNUM: amount must be > 0");
-        uint256 startId = _nextTokenId();
-        for (uint256 i = 0; i < amount; i++) {
-            _safeMint(to, startId + i);
-        }
-        emit BatchMinted(to, startId, amount);
-        return startId;
+    // Set function to set the royalty information for a token
+    function setRoyaltyInfo(address tokenAddress, address to, uint256 royaltyPercentage) external onlyOwner {
+        _setRoyaltyInfo(tokenAddress, to, royaltyPercentage);
     }
 
-    // Lazy mint with Merkle proof (allowlist)
-    function lazyMint(address to, bytes32[] calldata proof) external whenNotPaused nonReentrant returns (uint256) {
-        require(_verifyAllowlist(to, proof), "MAGNUM: invalid merkle proof");
-        uint256 tokenId = _nextTokenId();
-        _safeMint(to, tokenId);
-        emit TokenMinted(to, tokenId);
-        return tokenId;
-    }
-
-    // ---------------------------------------------------------------------
-    // Merkle allowlist management
-    // ---------------------------------------------------------------------
-    function setMerkleRoot(bytes32 newRoot) external onlyRole(ADMIN_ROLE) {
-        merkleRoot = newRoot;
-        emit MerkleRootUpdated(newRoot);
-    }
-
-    function _verifyAllowlist(address account, bytes32[] calldata proof) internal view returns (bool) {
-        bytes32 leaf = keccak256(abi.encodePacked(account));
-        return MerkleProofUpgradeable.verify(proof, merkleRoot, leaf);
-    }
-
-    // ---------------------------------------------------------------------
-    // URI management
-    // ---------------------------------------------------------------------
-    function setBaseURI(string calldata newBaseURI) external onlyRole(URI_SETTER_ROLE) {
-        _baseTokenURI = newBaseURI;
-        emit BaseURIUpdated(newBaseURI);
-    }
-
-    function _baseURI() internal view override returns (string memory) {
-        return _baseTokenURI;
-    }
-
-    // Optional: tokenURI override is provided by ERC721URIStorageUpgradeable
-
-    // ---------------------------------------------------------------------
-    // Royalty management
-    // ---------------------------------------------------------------------
-    function setRoyaltyInfo(address receiver, uint96 feeNumerator) external onlyRole(ROYALTY_SETTER_ROLE) {
-        _setDefaultRoyalty(receiver, feeNumerator);
-        emit RoyaltyInfoUpdated(receiver, feeNumerator);
-    }
-
-    // ---------------------------------------------------------------------
-    // Pausable controls
-    // ---------------------------------------------------------------------
-    function pause() external onlyRole(PAUSER_ROLE) {
-        _pause();
-    }
-
-    function unpause() external onlyRole(PAUSER_ROLE) {
-        _unpause();
-    }
-
-    // ---------------------------------------------------------------------
-    // Upgradeability
-    // ---------------------------------------------------------------------
-    function _authorizeUpgrade(address newImplementation) internal override onlyRole(ADMIN_ROLE) {}
-
-    // ---------------------------------------------------------------------
-    // Overrides required by Solidity
-    // ---------------------------------------------------------------------
-    function supportsInterface(bytes4 interfaceId) public view override(ERC721Upgradeable, ERC721EnumerableUpgradeable, ERC2981Upgradeable, AccessControlUpgradeable) returns (bool) {
-        return super.supportsInterface(interfaceId);
-    }
-
-    function _beforeTokenTransfer(address from, address to, uint256 tokenId) internal override(ERC721Upgradeable, ERC721EnumerableUpgradeable) whenNotPaused {
-        super._beforeTokenTransfer(from, to, tokenId);
-    }
-
-    function _burn(uint256 tokenId) internal override(ERC721Upgradeable, ERC721URIStorageUpgradeable) {
-        super._burn(tokenId);
-    }
-
-    function tokenURI(uint256 tokenId) public view override(ERC721Upgradeable, ERC721URIStorageUpgradeable) returns (string memory) {
-        return super.tokenURI(tokenId);
-    }
-
-    // ---------------------------------------------------------------------
-    // Internal helpers
-    // ---------------------------------------------------------------------
-    function _nextTokenId() internal returns (uint256) {
-        _currentTokenId += 1;
-        return _currentTokenId;
-    }
 }
