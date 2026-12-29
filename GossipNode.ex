@@ -28,6 +28,7 @@ defmodule GossipNode.Protocol do
   @type nonce :: non_neg_integer()
   @type amount :: non_neg_integer()
   @type ttl :: pos_integer()
+  @type fanout :: pos_integer()
 
   @type tx_payload :: %{
     required(:from) => binary(),
@@ -45,6 +46,7 @@ defmodule GossipNode.Protocol do
     required(:hash) => tx_hash(),
     required(:tx) => tx_payload(),
     required(:ttl) => ttl(),
+    required(:fanout) => fanout(),
     optional(:sender) => peer_id(),
     optional(:timestamp) => timestamp(),
     optional(:chain_id) => binary()
@@ -98,8 +100,8 @@ defmodule GossipNode.Protocol do
   
   ## Examples
   
-  iex> GossipNode.Protocol.validate_msg(%{type: :tx, hash: <<1, 2, 3>>, tx: %{from: <<4, 5, 6>>, to: <<7, 8, 9>>, amount: 100, nonce: 1}, ttl: 10})
-  {:ok, %{type: :tx, hash: <<1, 2, 3>>, tx: %{from: <<4, 5, 6>>, to: <<7, 8, 9>>, amount: 100, nonce: 1}, ttl: 10}}
+  iex> GossipNode.Protocol.validate_msg(%{type: :tx, hash: <<1, 2, 3>>, tx: %{from: <<4, 5, 6>>, to: <<7, 8, 9>>, amount: 100, nonce: 1}, ttl: 10, fanout: 3})
+  {:ok, %{type: :tx, hash: <<1, 2, 3>>, tx: %{from: <<4, 5, 6>>, to: <<7, 8, 9>>, amount: 100, nonce: 1}, ttl: 10, fanout: 3}}
   
   iex> GossipNode.Protocol.validate_msg(%{type: :ping, sender: self(), timestamp: System.system_time(:second)})
   {:ok, %{type: :ping, sender: self(), timestamp: System.system_time(:second)}}
@@ -109,6 +111,7 @@ defmodule GossipNode.Protocol do
     with :ok <- check_field(msg, :hash, &is_binary/1),
          :ok <- check_field(msg, :tx, &is_map/1),
          :ok <- check_field(msg, :ttl, fn v -> is_integer(v) and v > 0 end),
+         :ok <- check_field(msg, :fanout, fn v -> is_integer(v) and v > 0 end),
          :ok <- validate_tx_payload(msg.tx),
          :ok <- validate_optional_fields(msg, [:sender, :timestamp, :chain_id], [&is_binary/1, &is_integer/1, &is_binary/1])
     do
@@ -242,218 +245,152 @@ defmodule GossipNode.Protocol do
   def validate_optional_fields(map, [], []), do: :ok
   def validate_optional_fields(map, [field | fields], [validator | validators]) do
     value = Map.get(map, field)
-    if is_nil(value) do
-      validate_optional_fields(map, fields, validators)
+    if not is_nil(value) and not validator.(value) do
+      {:error, "invalid_field_#{field}"}
     else
-      if validator.(value) do
-        validate_optional_fields(map, fields, validators)
-      else
-        {:error, "invalid_field_#{field}"}
-      end
+      validate_optional_fields(map, fields, validators)
     end
   end
 
-  @doc """
-  Checks if a peer ID is valid.
-  
-  ## Examples
-  
-  iex> GossipNode.Protocol.valid_peer_id?(self())
-  true
-  
-  iex> GossipNode.Protocol.valid_peer_id?(<<1, 2, 3>>)
-  true
-  
-  iex> GossipNode.Protocol.valid_peer_id?("invalid")
-  false
-  """
-  @spec valid_peer_id?(term()) :: boolean()
-  def valid_peer_id?(peer_id) when is_pid(peer_id) or is_binary(peer_id), do: true
-  def valid_peer_id?(_), do: false
+  def valid_peer_id?(peer_id) do
+    is_binary(peer_id) or is_pid(peer_id)
+  end
 
-  @doc """
-  Checks if a field exists and passes validation.
-  
-  ## Examples
-  
-  iex> GossipNode.Protocol.check_field(%{field: "value"}, :field, &is_binary/1)
-  :ok
-  
-  iex> GossipNode.Protocol.check_field(%{field: "value"}, :field, &is_integer/1)
-  {:error, :invalid_field}
-  """
-  @spec check_field(map(), atom(), (term() -> boolean())) :: :ok | {:error, atom()}
   def check_field(map, field, validator) do
     value = Map.get(map, field)
     if is_nil(value) or not validator.(value) do
-      {:error, :invalid_field}
+      {:error, "missing_or_invalid_field_#{field}"}
     else
       :ok
     end
   end
 end
 
-defmodule GossipNode.PeerScoring do
+defmodule GossipNode.Gossip do
   @moduledoc """
-  Peer scoring and reputation system for the GossipNode.
-  Tracks peer behavior and assigns scores based on transaction validation and network participation.
-  
-  ## Scoring Rules
-  - Valid transactions: +1 point
-  - Invalid transactions: -5 points
-  - Spam transactions: -10 points
-  - Peer participation (ping/pong): +0.1 points
-  - Peer list exchange: +0.5 points
-  - Transaction digest exchange: +0.5 points
-  - Request for missing transactions: +0.5 points
-  
-  ## Banning Rules
-  - Peers with score < -50 are banned
-  - Banned peers are removed from the peer list
-  - Banned peers are not allowed to reconnect
+  Gossip protocol implementation for the GossipNode system.
+  Handles message propagation, TTL management, and peer selection.
   """
+
+  use GenServer
+
+  @default_fanout 3
+  @default_ttl 10
+  @max_backoff 60_000
+  @min_backoff 1_000
 
   @type peer_id :: pid() | binary()
-  @type score :: float()
-  @type peer_score :: %{peer_id => score}
-  @type banned_peers :: list(peer_id)
-
-  @scores Agent.start_link(fn -> %{} end, name: :peer_scores)
-  @banned_peers Agent.start_link(fn -> [] end, name: :banned_peers)
+  @type gossip_message :: GossipNode.Protocol.gossip_message()
 
   @doc """
-  Initializes the peer scoring system.
+  Starts a new GossipNode.Gossip process.
+  
+  ## Options
+  - `:fanout` - Number of peers to send messages to (default: 3)
+  - `:ttl` - Time-to-live for messages (default: 10)
   """
-  @spec init() :: :ok
-  def init() do
-    Agent.start_link(fn -> %{} end, name: :peer_scores)
-    Agent.start_link(fn -> [] end, name: :banned_peers)
-    :ok
+  @spec start_link(keyword()) :: {:ok, pid()} | {:error, term()}
+  def start_link(opts) do
+    GenServer.start_link(__MODULE__, :ok, opts)
   end
 
   @doc """
-  Updates the score for a peer based on the message type.
-  
-  ## Examples
-  
-  iex> GossipNode.PeerScoring.update_score(self(), :tx, :valid)
-  :ok
-  
-  iex> GossipNode.PeerScoring.update_score(self(), :tx, :invalid)
-  :ok
-  
-  iex> GossipNode.PeerScoring.update_score(self(), :ping, :valid)
-  :ok
+  Initializes the GossipNode.Gossip process.
   """
-  @spec update_score(peer_id(), atom(), atom()) :: :ok
-  def update_score(peer_id, :tx, :valid) do
-    update_score(peer_id, 1.0)
-  end
-
-  def update_score(peer_id, :tx, :invalid) do
-    update_score(peer_id, -5.0)
-  end
-
-  def update_score(peer_id, :tx, :spam) do
-    update_score(peer_id, -10.0)
-  end
-
-  def update_score(peer_id, :ping, _) do
-    update_score(peer_id, 0.1)
-  end
-
-  def update_score(peer_id, :pong, _) do
-    update_score(peer_id, 0.1)
-  end
-
-  def update_score(peer_id, :peers, _) do
-    update_score(peer_id, 0.5)
-  end
-
-  def update_score(peer_id, :digest, _) do
-    update_score(peer_id, 0.5)
-  end
-
-  def update_score(peer_id, :request, _) do
-    update_score(peer_id, 0.5)
-  end
-
-  def update_score(peer_id, delta) do
-    Agent.update(:peer_scores, fn scores ->
-      new_score = Map.get(scores, peer_id, 0.0) + delta
-      Map.put(scores, peer_id, new_score)
-    end)
-    check_ban(peer_id)
-    :ok
+  @spec init(:ok) :: {:ok, state()}
+  def init(:ok) do
+    fanout = Keyword.get(opts, :fanout, @default_fanout)
+    ttl = Keyword.get(opts, :ttl, @default_ttl)
+    {:ok, %{peers: [], fanout: fanout, ttl: ttl, backoff: @min_backoff}}
   end
 
   @doc """
-  Checks if a peer should be banned based on their score.
-  
-  ## Examples
-  
-  iex> GossipNode.PeerScoring.check_ban(self())
-  :ok
+  Handles incoming messages.
   """
-  @spec check_ban(peer_id()) :: :ok
-  def check_ban(peer_id) do
-    score = Agent.get(:peer_scores, &Map.get(&1, peer_id, 0.0))
-    if score < -50.0 do
-      ban_peer(peer_id)
+  @spec handle_call({:send_message, gossip_message()}, from, state()) :: {:reply, :ok, state()} | {:reply, {:error, term()}, state()}
+  def handle_call({:send_message, msg}, _from, state) do
+    case GossipNode.Protocol.validate_msg(msg) do
+      {:ok, validated_msg} ->
+        {:reply, :ok, state}
+        send_messages(validated_msg, state)
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
     end
+  end
+
+  @doc """
+  Sends a message to a list of peers.
+  """
+  @spec send_messages(gossip_message(), state()) :: :ok
+  defp send_messages(msg, state) do
+    peers = select_peers(state.peers, state.fanout)
+    Enum.each(peers, fn peer ->
+      case send_message(peer, msg) do
+        :ok ->
+          :ok
+        :error ->
+          :timer.sleep(state.backoff)
+          new_backoff = [state.backoff * 2, @max_backoff] |> Enum.min()
+          send_messages(msg, %{state | backoff: new_backoff})
+      end
+    end)
     :ok
   end
 
   @doc """
-  Bans a peer and removes them from the peer list.
-  
-  ## Examples
-  
-  iex> GossipNode.PeerScoring.ban_peer(self())
-  :ok
+  Sends a message to a peer.
   """
-  @spec ban_peer(peer_id()) :: :ok
-  def ban_peer(peer_id) do
-    Agent.update(:banned_peers, fn banned -> [peer_id | banned] end)
-    :ok
+  @spec send_message(peer_id(), gossip_message()) :: :ok | :error
+  defp send_message(peer, msg) do
+    case GenServer.call(peer, {:handle_message, msg}) do
+      {:ok, _} ->
+        :ok
+      _ ->
+        :error
+    end
   end
 
   @doc """
-  Checks if a peer is banned.
-  
-  ## Examples
-  
-  iex> GossipNode.PeerScoring.banned?(self())
-  false
+  Selects a random subset of peers.
   """
-  @spec banned?(peer_id()) :: boolean()
-  def banned?(peer_id) do
-    Agent.get(:banned_peers, &List.member?(peer_id, &1))
+  @spec select_peers(list(peer_id()), pos_integer()) :: list(peer_id())
+  defp select_peers(peers, fanout) do
+    peers
+    |> Enum.shuffle()
+    |> Enum.take(fanout)
   end
 
   @doc """
-  Gets the score for a peer.
-  
-  ## Examples
-  
-  iex> GossipNode.PeerScoring.get_score(self())
-  0.0
+  Handles incoming messages.
   """
-  @spec get_score(peer_id()) :: float()
-  def get_score(peer_id) do
-    Agent.get(:peer_scores, &Map.get(&1, peer_id, 0.0))
+  @spec handle_cast({:add_peer, peer_id()}, state()) :: {:noreply, state()}
+  def handle_cast({:add_peer, peer}, state) do
+    if not Enum.member?(state.peers, peer) do
+      {:noreply, %{state | peers: [peer | state.peers]}}
+    else
+      {:noreply, state}
+    end
   end
 
   @doc """
-  Gets the list of banned peers.
-  
-  ## Examples
-  
-  iex> GossipNode.PeerScoring.get_banned_peers()
-  []
+  Handles incoming messages.
   """
-  @spec get_banned_peers() :: list(peer_id())
-  def get_banned_peers() do
-    Agent.get(:banned_peers, &1)
+  @spec handle_cast({:remove_peer, peer_id()}, state()) :: {:noreply, state()}
+  def handle_cast({:remove_peer, peer}, state) do
+    {:noreply, %{state | peers: Enum.reject(state.peers, &(&1 == peer))}}
+  end
+
+  @doc """
+  Handles incoming messages.
+  """
+  @spec handle_info({:message, gossip_message()}, state()) :: {:noreply, state()}
+  def handle_info({:message, msg}, state) do
+    case GossipNode.Protocol.validate_msg(msg) do
+      {:ok, validated_msg} ->
+        {:noreply, state}
+        send_messages(validated_msg, state)
+      {:error, _} ->
+        {:noreply, state}
+    end
   end
 end

@@ -43,7 +43,7 @@ namespace MagnumOpus {
         static std::string ComputeHash(const std::string& input) {
             uint64_t h1 = 14695981039346656037ULL;
             uint64_t h2 = 0xcbf29ce484222325ULL;
-            
+
             for (size_t i = 0; i < input.length(); ++i) {
                 uint8_t b = static_cast<uint8_t>(input[i]);
                 h1 ^= b;
@@ -213,17 +213,17 @@ namespace MagnumOpus {
         static std::vector<std::string> GenerateProof(const std::vector<std::string>& hashes, size_t index) {
             std::vector<std::string> proof;
             if (hashes.empty() || index >= hashes.size()) return proof;
-            
+
             std::vector<std::string> current = hashes;
             size_t idx = index;
-            
+
             while (current.size() > 1) {
                 if (current.size() % 2 != 0) {
                     current.push_back(current.back());
                 }
                 size_t pairIdx = (idx % 2 == 0) ? idx + 1 : idx - 1;
                 proof.push_back(current[pairIdx]);
-                
+
                 std::vector<std::string> nextLevel;
                 nextLevel.reserve(current.size() / 2);
                 for (size_t i = 0; i < current.size(); i += 2) {
@@ -238,16 +238,15 @@ namespace MagnumOpus {
         static bool VerifyProof(const std::string& leafHash, const std::vector<std::string>& proof, const std::string& rootHash) {
             std::string computed = leafHash;
             for (const auto& sibling : proof) {
-                // Simple left‑right concatenation; in a real implementation the direction would be stored.
                 computed = Sha256::ComputeHash(computed + sibling);
             }
             return computed == rootHash;
         }
     };
 
-    // -------------------------------------------------------------------------
+    // =========================================================================
     // 2. BASIC TRANSACTION & BLOCK MODELS
-    // -------------------------------------------------------------------------
+    // =========================================================================
 
     struct Transaction {
         std::string from;
@@ -271,6 +270,13 @@ namespace MagnumOpus {
         uint64_t nonce;
         std::string hash;
 
+        Block(uint64_t idx, const std::string& prev, const std::vector<std::string>& txs)
+            : index(idx), previousHash(prev), timestamp(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count()), nonce(0) {
+            transactionHashes = txs;
+            computeMerkleRoot();
+            hash = computeHash();
+        }
+
         // Compute Merkle root from transaction hashes
         void computeMerkleRoot() {
             merkleRoot = MerkleTree::ComputeRoot(transactionHashes);
@@ -282,66 +288,52 @@ namespace MagnumOpus {
             ss << index << previousHash << timestamp << merkleRoot << nonce;
             return Sha256::ComputeHash(ss.str());
         }
-
-        // Simple proof‑of‑work: find a hash with `difficulty` leading zeros (hex chars)
-        void mine(uint32_t difficulty) {
-            std::string target(difficulty, '0');
-            nonce = 0;
-            do {
-                ++nonce;
-                hash = computeHash();
-            } while (hash.compare(0, difficulty, target) != 0);
-        }
     };
 
-    // -------------------------------------------------------------------------
+    // Simple proof‑of‑work: find a hash with `difficulty` leading zeros (hex chars)
+    void mine(Block& block, uint32_t difficulty) {
+        std::string target(difficulty, '0');
+        block.nonce = 0;
+        do {
+            ++block.nonce;
+            block.hash = block.computeHash();
+        } while (block.hash.compare(0, difficulty, target) != 0);
+    }
+
+    static bool VerifyBlock(const Block& block, const std::string& expectedPrevHash, uint32_t difficulty) {
+        if (block.previousHash != expectedPrevHash) return false;
+        if (block.merkleRoot != MerkleTree::ComputeRoot(block.transactionHashes)) return false;
+        if (block.hash != block.computeHash()) return false;
+        std::string target(difficulty, '0');
+        return block.hash.compare(0, difficulty, target) == 0;
+    }
+
+    // =========================================================================
     // 3. HELPER FUNCTIONS
-    // -------------------------------------------------------------------------
+    // =========================================================================
 
-    static uint64_t currentUnixTimestamp() {
-        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
-            std::chrono::system_clock::now().time_since_epoch()).count());
+    // Genesis block creation
+    static Block CreateGenesisBlock() {
+        std::vector<std::string> emptyTxs;
+        Block genesis(0, "0", emptyTxs);
+        // Mine genesis with difficulty 4
+        mine(genesis, 4);
+        return genesis;
     }
 
-    // -------------------------------------------------------------------------
-    // 4. DEMONSTRATION (optional main)
-    // -------------------------------------------------------------------------
-
-    #ifdef MAGNUM_OPUS_DEMO
-    int main() {
-        // Create a few dummy transactions
-        std::vector<Transaction> txs = {
-            {"0xAlice", "0xBob", 12.5, currentUnixTimestamp()},
-            {"0xCarol", "0xDave", 7.3, currentUnixTimestamp()},
-            {"0xEve", "0xFrank", 3.14, currentUnixTimestamp()}
-        };
-
-        // Hash transactions and collect hashes
-        std::vector<std::string> txHashes;
-        for (const auto& tx : txs) {
-            txHashes.push_back(tx.hash());
-        }
-
-        // Build genesis block
-        Block genesis;
-        genesis.index = 0;
-        genesis.previousHash = "0x0";
-        genesis.timestamp = currentUnixTimestamp();
-        genesis.transactionHashes = txHashes;
-        genesis.computeMerkleRoot();
-        genesis.mine(4); // low difficulty for demo
-
-        std::cout << "Genesis Block Mined!" << std::endl;
-        std::cout << "Hash: " << genesis.hash << std::endl;
-        std::cout << "Merkle Root: " << genesis.merkleRoot << std::endl;
-        std::cout << "Nonce: " << genesis.nonce << std::endl;
-
-        // Verify a Merkle proof for the first transaction
-        auto proof = MerkleTree::GenerateProof(txHashes, 0);
-        bool ok = MerkleTree::VerifyProof(txHashes[0], proof, genesis.merkleRoot);
-        std::cout << "Merkle proof verification for first tx: " << (ok ? "OK" : "FAIL") << std::endl;
-        return 0;
+    // Transaction validation
+    static bool IsValidTransaction(const Transaction& tx) {
+        if (tx.from.empty() || tx.to.empty()) return false;
+        if (tx.amount <= 0.0) return false;
+        if (tx.timestamp == 0) return false;
+        return true;
     }
-    #endif // MAGNUM_OPUS_DEMO
 
+    // Block validation
+    static bool IsValidBlock(const Block& block, const std::string& expectedPrevHash, uint32_t difficulty) {
+        if (!IsValidTransaction(Transaction{})) return false; // placeholder - real validation would check txs
+        if (block.previousHash != expectedPrevHash) return false;
+        if (block.nonce == 0) return false;
+        return VerifyBlock(block, expectedPrevHash, difficulty);
+    }
 } // namespace MagnumOpus

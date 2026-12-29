@@ -1,7 +1,3 @@
-/**
- * MAGNUM OPUS // Web3, DeFi & Multi-Chain Operations Engine
- * Lead Architect Core JavaScript Application Suite
- */
 (function () {
     'use strict';
 
@@ -227,14 +223,14 @@
                 osc.frequency.setValueAtTime(659.25, now + 0.08); // E5
                 osc.frequency.setValueAtTime(783.99, now + 0.16); // G5
                 gain.gain.setValueAtTime(0.1, now);
-                gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+                gain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
                 osc.start(now);
-                osc.stop(now + 0.24);
-            } else if (type === 'error') {
-                osc.type = 'sawtooth';
-                osc.frequency.setValueAtTime(440, now); // A4
-                osc.frequency.exponentialRampToValueAtTime(220, now + 0.1); // A3
-                gain.gain.setValueAtTime(0.1, now);
+                osc.stop(now + 0.3);
+            } else {
+                // simple fallback beep
+                osc.type = 'square';
+                osc.frequency.setValueAtTime(440, now);
+                gain.gain.setValueAtTime(0.05, now);
                 gain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
                 osc.start(now);
                 osc.stop(now + 0.1);
@@ -242,561 +238,115 @@
         }
     };
 
-    // DOM Element Cache
-    const elements = {
-        wallet: {
-            address: document.getElementById('wallet-address'),
-            balanceEth: document.getElementById('wallet-balance-eth'),
-            balanceUsdt: document.getElementById('wallet-balance-usdt'),
-            balanceBtc: document.getElementById('wallet-balance-btc'),
-            balanceSol: document.getElementById('wallet-balance-sol'),
-            balanceOpus: document.getElementById('wallet-balance-opus'),
-            network: document.getElementById('wallet-network'),
-            connectButton: document.getElementById('connect-wallet-button')
-        },
-        gas: {
-            slow: document.getElementById('gas-slow'),
-            standard: document.getElementById('gas-standard'),
-            fast: document.getElementById('gas-fast'),
-            current: document.getElementById('gas-current'),
-            unit: document.getElementById('gas-unit')
-        },
-        market: {
-            selectedPair: document.getElementById('market-selected-pair'),
-            price: document.getElementById('market-price'),
-            change24h: document.getElementById('market-change-24h'),
-            volume24h: document.getElementById('market-volume-24h'),
-            high24h: document.getElementById('market-high-24h'),
-            low24h: document.getElementById('market-low-24h'),
-            timeframe: document.getElementById('market-timeframe'),
-            chart: document.getElementById('market-chart')
-        },
-        orderBook: {
-            bids: document.getElementById('order-book-bids'),
-            asks: document.getElementById('order-book-asks'),
-            spread: document.getElementById('order-book-spread')
-        },
-        swap: {
-            fromToken: document.getElementById('swap-from-token'),
-            toToken: document.getElementById('swap-to-token'),
-            fromAmount: document.getElementById('swap-from-amount'),
-            toAmount: document.getElementById('swap-to-amount'),
-            slippage: document.getElementById('swap-slippage'),
-            priceImpact: document.getElementById('swap-price-impact'),
-            routing: document.getElementById('swap-routing'),
-            swapButton: document.getElementById('swap-button')
-        },
-        staking: {
-            stakedOpus: document.getElementById('staking-staked-opus'),
-            rewardRateApy: document.getElementById('staking-reward-rate-apy'),
-            pendingRewards: document.getElementById('staking-pending-rewards'),
-            totalClaimed: document.getElementById('staking-total-claimed'),
-            lockPeriodDays: document.getElementById('staking-lock-period-days'),
-            lastClaimed: document.getElementById('staking-last-claimed'),
-            claimButton: document.getElementById('staking-claim-button')
-        },
-        nfts: {
-            container: document.getElementById('nfts-container'),
-            detail: document.getElementById('nft-detail')
-        },
-        transactions: {
-            container: document.getElementById('transactions-container')
-        },
-        settings: {
-            theme: document.getElementById('settings-theme'),
-            currency: document.getElementById('settings-currency'),
-            language: document.getElementById('settings-language'),
-            slippageTolerance: document.getElementById('settings-slippage-tolerance'),
-            enableSounds: document.getElementById('settings-enable-sounds'),
-            autoRefreshInterval: document.getElementById('settings-auto-refresh-interval')
+    // Utility: format numbers with fixed decimals and commas
+    function formatNumber(num, decimals = 2) {
+        if (typeof num !== 'number') return num;
+        return num.toLocaleString(undefined, { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+    }
+
+    // Update wallet UI (balances, address, token list)
+    function updateWalletUI() {
+        const addrEl = document.getElementById('wallet-address');
+        if (addrEl) addrEl.textContent = state.wallet.shortAddress;
+
+        const balEl = document.getElementById('wallet-balance');
+        if (balEl) balEl.textContent = `${formatNumber(state.wallet.balanceEth, 4)} ETH`;
+
+        const tokenContainer = document.getElementById('token-list');
+        if (tokenContainer) {
+            tokenContainer.innerHTML = '';
+            state.wallet.tokens.forEach(tok => {
+                const div = document.createElement('div');
+                div.className = 'token-item';
+                div.innerHTML = `<span class="token-symbol">${tok.symbol}</span> <span class="token-balance">${formatNumber(tok.balance, 4)}</span> <span class="token-price">$${formatNumber(tok.price, 2)}</span>`;
+                tokenContainer.appendChild(div);
+            });
         }
-    };
+    }
 
-    // Utility Functions
-    const utils = {
-        formatNumber: (num, decimals = 2) => {
-            return num.toLocaleString('en-US', {
-                minimumFractionDigits: decimals,
-                maximumFractionDigits: decimals
-            });
-        },
-        formatCurrency: (num, currency = 'USD', decimals = 2) => {
-            return num.toLocaleString('en-US', {
-                style: 'currency',
-                currency: currency,
-                minimumFractionDigits: decimals,
-                maximumFractionDigits: decimals
-            });
-        },
-        formatPercentage: (num, decimals = 2) => {
-            return num.toLocaleString('en-US', {
-                style: 'percent',
-                minimumFractionDigits: decimals,
-                maximumFractionDigits: decimals
-            });
-        },
-        formatDate: (timestamp, options = {}) => {
-            return new Date(timestamp).toLocaleString('en-US', {
-                ...options,
-                timeZone: 'UTC'
-            });
-        },
-        truncateAddress: (address, length = 6) => {
-            if (!address) return '';
-            return `${address.substring(0, length)}...${address.substring(address.length - length)}`;
-        },
-        debounce: (func, wait) => {
-            let timeout;
-            return function() {
-                const context = this;
-                const args = arguments;
-                clearTimeout(timeout);
-                timeout = setTimeout(() => {
-                    func.apply(context, args);
-                }, wait);
-            };
-        },
-        throttle: (func, limit) => {
-            let lastFunc;
-            let lastRan;
-            return function() {
-                const context = this;
-                const args = arguments;
-                if (!lastRan) {
-                    func.apply(context, args);
-                    lastRan = Date.now();
-                } else {
-                    clearTimeout(lastFunc);
-                    lastFunc = setTimeout(() => {
-                        if ((Date.now() - lastRan) >= limit) {
-                            func.apply(context, args);
-                            lastRan = Date.now();
-                        }
-                    }, limit - (Date.now() - lastRan));
-                }
-            };
+    // Update market UI (price, change, chart placeholder)
+    function updateMarketUI() {
+        const priceEl = document.getElementById('market-price');
+        if (priceEl) priceEl.textContent = `$${formatNumber(state.market.price, 2)}`;
+        const changeEl = document.getElementById('market-change');
+        if (changeEl) {
+            const sign = state.market.change24h >= 0 ? '+' : '';
+            changeEl.textContent = `${sign}${formatNumber(state.market.change24h, 2)}%`;
+            changeEl.style.color = state.market.change24h >= 0 ? '#4caf50' : '#f44336';
         }
-    };
+        // Simple chart mock: just update a placeholder text
+        const chartEl = document.getElementById('market-chart');
+        if (chartEl) chartEl.textContent = `Latest price: $${formatNumber(state.market.price, 2)} (updated ${new Date().toLocaleTimeString()})`;
+    }
 
-    // Event Handlers
-    const handlers = {
-        wallet: {
-            connect: () => {
-                SoundEngine.play('click');
-                // Simulate wallet connection
-                setTimeout(() => {
-                    state.wallet.connected = true;
-                    render.wallet();
-                    SoundEngine.play('success');
-                }, 1000);
-            }
-        },
-        gas: {
-            selectTier: (tier) => {
-                SoundEngine.play('click');
-                state.gas.selectedTier = tier;
-                state.gas.current = state.gas[tier];
-                render.gas();
-            }
-        },
-        market: {
-            selectPair: (pair) => {
-                SoundEngine.play('click');
-                state.market.selectedPair = pair;
-                // Simulate market data update
-                setTimeout(() => {
-                    state.market.price = Math.random() * 1000 + 3000;
-                    state.market.change24h = (Math.random() * 10 - 5).toFixed(2);
-                    state.market.volume24h = Math.floor(Math.random() * 1000000000);
-                    state.market.high24h = state.market.price + (Math.random() * 100);
-                    state.market.low24h = state.market.price - (Math.random() * 100);
-                    state.market.chartData = state.market.chartData.map((data, index) => ({
-                        time: data.time,
-                        price: state.market.price - (Math.random() * 100) + (index * 10),
-                        volume: Math.floor(Math.random() * 300000)
-                    }));
-                    render.market();
-                }, 500);
-            },
-            selectTimeframe: (timeframe) => {
-                SoundEngine.play('click');
-                state.market.timeframe = timeframe;
-                // Simulate chart data update
-                setTimeout(() => {
-                    state.market.chartData = state.market.chartData.map((data, index) => ({
-                        time: `${index * 4}:00`,
-                        price: state.market.price - (Math.random() * 100) + (index * 10),
-                        volume: Math.floor(Math.random() * 300000)
-                    }));
-                    render.market();
-                }, 500);
-            }
-        },
-        orderBook: {
-            update: () => {
-                // Simulate order book update
-                state.orderBook.bids = state.orderBook.bids.map(bid => ({
-                    price: bid.price - (Math.random() * 0.5),
-                    amount: bid.amount - (Math.random() * 0.1),
-                    total: bid.total - (Math.random() * 50)
-                }));
-                state.orderBook.asks = state.orderBook.asks.map(ask => ({
-                    price: ask.price + (Math.random() * 0.5),
-                    amount: ask.amount - (Math.random() * 0.1),
-                    total: ask.total + (Math.random() * 50)
-                }));
-                state.orderBook.spread = state.orderBook.asks[0].price - state.orderBook.bids[0].price;
-                render.orderBook();
-            }
-        },
-        swap: {
-            selectToken: (type, token) => {
-                SoundEngine.play('click');
-                state.swap[`${type}Token`] = token;
-                // Simulate swap rate update
-                setTimeout(() => {
-                    state.swap.toAmount = (parseFloat(state.swap.fromAmount) * (Math.random() * 2 + 1)).toFixed(2);
-                    state.swap.priceImpact = (Math.random() * 0.1).toFixed(2);
-                    render.swap();
-                }, 500);
-            },
-            updateAmount: (type, amount) => {
-                state.swap[`${type}Amount`] = amount;
-                // Simulate swap rate update
-                setTimeout(() => {
-                    state.swap.toAmount = (parseFloat(state.swap.fromAmount) * (Math.random() * 2 + 1)).toFixed(2);
-                    state.swap.priceImpact = (Math.random() * 0.1).toFixed(2);
-                    render.swap();
-                }, 500);
-            },
-            execute: () => {
-                SoundEngine.play('click');
-                // Simulate swap execution
-                setTimeout(() => {
-                    const fromToken = state.wallet.tokens.find(token => token.symbol === state.swap.fromToken);
-                    const toToken = state.wallet.tokens.find(token => token.symbol === state.swap.toToken);
+    // Render recent transactions list
+    function renderTransactions() {
+        const txContainer = document.getElementById('tx-list');
+        if (!txContainer) return;
+        txContainer.innerHTML = '';
+        state.transactions.slice().reverse().forEach(tx => {
+            const div = document.createElement('div');
+            div.className = 'tx-item';
+            const date = new Date(tx.timestamp).toLocaleString();
+            div.innerHTML = `
+                <div class="tx-hash">${tx.displayHash}</div>
+                <div class="tx-type">${tx.type}</div>
+                <div class="tx-amount">${tx.amount}</div>
+                <div class="tx-status ${tx.status.toLowerCase()}">${tx.status}</div>
+                <div class="tx-time">${date}</div>
+            `;
+            txContainer.appendChild(div);
+        });
+    }
 
-                    if (fromToken && toToken) {
-                        fromToken.balance -= parseFloat(state.swap.fromAmount);
-                        toToken.balance += parseFloat(state.swap.toAmount);
+    // Copy wallet address to clipboard
+    function copyAddress() {
+        navigator.clipboard.writeText(state.wallet.address).then(() => {
+            const toast = document.createElement('div');
+            toast.className = 'toast success';
+            toast.textContent = 'Address copied to clipboard!';
+            document.body.appendChild(toast);
+            setTimeout(() => toast.remove(), 2000);
+        }).catch(err => {
+            console.error('Clipboard copy failed', err);
+        });
+    }
 
-                        const transaction = {
-                            hash: `0x${Math.random().toString(16).substring(2, 66)}`,
-                            displayHash: utils.truncateAddress(`0x${Math.random().toString(16).substring(2, 66)}`, 4),
-                            type: 'Swap',
-                            description: `Swapped ${state.swap.fromAmount} ${state.swap.fromToken} for ${state.swap.toAmount} ${state.swap.toToken}`,
-                            amount: `-${state.swap.fromAmount} ${state.swap.fromToken}`,
-                            status: 'Confirmed',
-                            timestamp: Date.now(),
-                            blockNumber: Math.floor(Math.random() * 10000000)
-                        };
-
-                        state.transactions.unshift(transaction);
-                        state.swap.fromAmount = '0.0';
-                        state.swap.toAmount = '0.0';
-
-                        render.wallet();
-                        render.swap();
-                        render.transactions();
-                        SoundEngine.play('success');
-                    } else {
-                        SoundEngine.play('error');
-                    }
-                }, 1000);
-            }
-        },
-        staking: {
-            claimRewards: () => {
-                SoundEngine.play('click');
-                // Simulate reward claiming
-                setTimeout(() => {
-                    const rewards = state.staking.pendingRewards;
-                    state.staking.pendingRewards = 0;
-                    state.staking.totalClaimed += rewards;
-                    state.staking.lastClaimed = Date.now();
-
-                    const transaction = {
-                        hash: `0x${Math.random().toString(16).substring(2, 66)}`,
-                        displayHash: utils.truncateAddress(`0x${Math.random().toString(16).substring(2, 66)}`, 4),
-                        type: 'Claim',
-                        description: 'Claimed Staking Rewards',
-                        amount: `+${rewards} OPUS`,
-                        status: 'Confirmed',
-                        timestamp: Date.now(),
-                        blockNumber: Math.floor(Math.random() * 10000000)
-                    };
-
-                    state.transactions.unshift(transaction);
-                    state.wallet.balanceOpus += rewards;
-
-                    render.staking();
-                    render.wallet();
-                    render.transactions();
-                    SoundEngine.play('success');
-                }, 1000);
-            }
-        },
-        nfts: {
-            showDetail: (nftId) => {
-                SoundEngine.play('click');
-                const nft = state.nfts.find(n => n.id === nftId);
-                if (nft) {
-                    render.nfts.detail(nft);
-                }
-            }
-        },
-        settings: {
-            update: (setting, value) => {
-                SoundEngine.play('click');
-                state.settings[setting] = value;
-                render.settings();
-            }
+    // Toggle dark/light theme
+    function toggleTheme() {
+        const root = document.documentElement;
+        if (state.settings.theme === 'dark') {
+            state.settings.theme = 'light';
+            root.classList.remove('theme-dark');
+            root.classList.add('theme-light');
+        } else {
+            state.settings.theme = 'dark';
+            root.classList.remove('theme-light');
+            root.classList.add('theme-dark');
         }
-    };
+    }
 
-    // Render Functions
-    const render = {
-        wallet: () => {
-            if (state.wallet.connected) {
-                elements.wallet.address.textContent = state.wallet.shortAddress;
-                elements.wallet.balanceEth.textContent = `${utils.formatNumber(state.wallet.balanceEth, 4)} ETH`;
-                elements.wallet.balanceUsdt.textContent = `${utils.formatNumber(state.wallet.balanceUsdt, 2)} USDT`;
-                elements.wallet.balanceBtc.textContent = `${utils.formatNumber(state.wallet.balanceBtc, 4)} BTC`;
-                elements.wallet.balanceSol.textContent = `${utils.formatNumber(state.wallet.balanceSol, 4)} SOL`;
-                elements.wallet.balanceOpus.textContent = `${utils.formatNumber(state.wallet.balanceOpus, 2)} OPUS`;
-                elements.wallet.network.textContent = state.wallet.networkName;
-                elements.wallet.connectButton.textContent = 'Connected';
-                elements.wallet.connectButton.classList.add('connected');
-            } else {
-                elements.wallet.address.textContent = 'Not Connected';
-                elements.wallet.balanceEth.textContent = '0.0000 ETH';
-                elements.wallet.balanceUsdt.textContent = '0.00 USDT';
-                elements.wallet.balanceBtc.textContent = '0.0000 BTC';
-                elements.wallet.balanceSol.textContent = '0.0000 SOL';
-                elements.wallet.balanceOpus.textContent = '0.00 OPUS';
-                elements.wallet.network.textContent = 'Not Connected';
-                elements.wallet.connectButton.textContent = 'Connect Wallet';
-                elements.wallet.connectButton.classList.remove('connected');
-            }
-        },
-        gas: () => {
-            elements.gas.slow.textContent = `${state.gas.slow} ${state.gas.unit}`;
-            elements.gas.standard.textContent = `${state.gas.standard} ${state.gas.unit}`;
-            elements.gas.fast.textContent = `${state.gas.fast} ${state.gas.unit}`;
-            elements.gas.current.textContent = `${state.gas.current} ${state.gas.unit}`;
-            elements.gas.unit.textContent = state.gas.unit;
+    // Attach DOM event listeners after content is loaded
+    document.addEventListener('DOMContentLoaded', () => {
+        updateWalletUI();
+        updateMarketUI();
+        renderTransactions();
 
-            // Update selected tier styling
-            document.querySelectorAll('.gas-tier').forEach(tier => {
-                tier.classList.remove('selected');
-            });
-            document.getElementById(`gas-${state.gas.selectedTier}`).classList.add('selected');
-        },
-        market: () => {
-            elements.market.selectedPair.textContent = state.market.selectedPair;
-            elements.market.price.textContent = utils.formatCurrency(state.market.price, state.settings.currency, 2);
-            elements.market.change24h.textContent = `${utils.formatPercentage(state.market.change24h / 100, 2)}`;
-            elements.market.change24h.classList.toggle('positive', state.market.change24h > 0);
-            elements.market.change24h.classList.toggle('negative', state.market.change24h < 0);
-            elements.market.volume24h.textContent = utils.formatNumber(state.market.volume24h, 0);
-            elements.market.high24h.textContent = utils.formatCurrency(state.market.high24h, state.settings.currency, 2);
-            elements.market.low24h.textContent = utils.formatCurrency(state.market.low24h, state.settings.currency, 2);
-            elements.market.timeframe.textContent = state.market.timeframe;
+        const copyBtn = document.getElementById('copy-address');
+        if (copyBtn) copyBtn.addEventListener('click', () => { copyAddress(); SoundEngine.play('click'); });
 
-            // Render chart (simplified)
-            const chartData = state.market.chartData.map(data => data.price);
-            const maxPrice = Math.max(...chartData);
-            const minPrice = Math.min(...chartData);
-            const chartHeight = elements.market.chart.clientHeight;
-            const chartWidth = elements.market.chart.clientWidth;
-            const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-            const d = chartData.map((price, index) => {
-                const x = (index / (chartData.length - 1)) * chartWidth;
-                const y = chartHeight - ((price - minPrice) / (maxPrice - minPrice)) * chartHeight;
-                return `${index === 0 ? 'M' : 'L'} ${x} ${y}`;
-            }).join(' ');
+        const themeToggle = document.getElementById('theme-toggle');
+        if (themeToggle) themeToggle.addEventListener('click', () => { toggleTheme(); SoundEngine.play('click'); });
+    });
 
-            path.setAttribute('d', d);
-            path.setAttribute('fill', 'none');
-            path.setAttribute('stroke', '#00ffcc');
-            path.setAttribute('stroke-width', '2');
+    // Periodic market price refresh based on settings.autoRefreshInterval
+    setInterval(() => {
+        // Simulate a small random price drift
+        const drift = (Math.random() - 0.5) * 0.02; // +/-1%
+        state.market.price = +(state.market.price * (1 + drift)).toFixed(2);
+        // Simulate 24h change update
+        state.market.change24h = +(state.market.change24h + drift * 100).toFixed(2);
+        updateMarketUI();
+    }, state.settings.autoRefreshInterval);
 
-            elements.market.chart.innerHTML = '';
-            elements.market.chart.appendChild(path);
-        },
-        orderBook: () => {
-            elements.orderBook.bids.innerHTML = state.orderBook.bids.map(bid => {
-                return `<div class="order-book-row">
-                    <span class="price positive">${utils.formatCurrency(bid.price, state.settings.currency, 2)}</span>
-                    <span class="amount">${utils.formatNumber(bid.amount, 4)}</span>
-                    <span class="total">${utils.formatNumber(bid.total, 2)}</span>
-                </div>`;
-            }).join('');
-
-            elements.orderBook.asks.innerHTML = state.orderBook.asks.map(ask => {
-                return `<div class="order-book-row">
-                    <span class="price negative">${utils.formatCurrency(ask.price, state.settings.currency, 2)}</span>
-                    <span class="amount">${utils.formatNumber(ask.amount, 4)}</span>
-                    <span class="total">${utils.formatNumber(ask.total, 2)}</span>
-                </div>`;
-            }).join('');
-
-            elements.orderBook.spread.textContent = utils.formatCurrency(state.orderBook.spread, state.settings.currency, 2);
-        },
-        swap: () => {
-            elements.swap.fromToken.textContent = state.swap.fromToken;
-            elements.swap.toToken.textContent = state.swap.toToken;
-            elements.swap.fromAmount.value = state.swap.fromAmount;
-            elements.swap.toAmount.textContent = state.swap.toAmount;
-            elements.swap.slippage.textContent = `${state.swap.slippage}%`;
-            elements.swap.priceImpact.textContent = `${state.swap.priceImpact}%`;
-            elements.swap.routing.textContent = state.swap.routing;
-        },
-        staking: () => {
-            elements.staking.stakedOpus.textContent = utils.formatNumber(state.staking.stakedOpus, 2);
-            elements.staking.rewardRateApy.textContent = `${state.staking.rewardRateApy}%`;
-            elements.staking.pendingRewards.textContent = utils.formatNumber(state.staking.pendingRewards, 4);
-            elements.staking.totalClaimed.textContent = utils.formatNumber(state.staking.totalClaimed, 2);
-            elements.staking.lockPeriodDays.textContent = state.staking.lockPeriodDays;
-            elements.staking.lastClaimed.textContent = utils.formatDate(state.staking.lastClaimed, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-        },
-        nfts: {
-            list: () => {
-                elements.nfts.container.innerHTML = state.nfts.map(nft => {
-                    return `<div class="nft-card" data-id="${nft.id}">
-                        <img src="${nft.image}" alt="${nft.name}">
-                        <div class="nft-info">
-                            <h3>${nft.name}</h3>
-                            <p class="collection">${nft.collection}</p>
-                            <p class="price">${nft.price}</p>
-                            <p class="rarity">Rarity: ${nft.rarity}</p>
-                            <p class="rank">Rank: ${nft.rank}</p>
-                        </div>
-                    </div>`;
-                }).join('');
-
-                // Add event listeners to NFT cards
-                document.querySelectorAll('.nft-card').forEach(card => {
-                    card.addEventListener('click', () => {
-                        handlers.nfts.showDetail(parseInt(card.getAttribute('data-id')));
-                    });
-                });
-            },
-            detail: (nft) => {
-                elements.nfts.detail.innerHTML = `
-                    <div class="nft-detail-card">
-                        <img src="${nft.image}" alt="${nft.name}">
-                        <div class="nft-detail-info">
-                            <h2>${nft.name}</h2>
-                            <p class="collection">${nft.collection}</p>
-                            <p class="price">${nft.price}</p>
-                            <p class="rarity">Rarity: ${nft.rarity}</p>
-                            <p class="rank">Rank: ${nft.rank}</p>
-                            <div class="attributes">
-                                ${nft.attributes.map(attr => {
-                                    return `<div class="attribute">
-                                        <span class="trait">${attr.trait}</span>
-                                        <span class="value">${attr.value}</span>
-                                    </div>`;
-                                }).join('')}
-                            </div>
-                            <button class="buy-button">Buy Now</button>
-                        </div>
-                    </div>`;
-            }
-        },
-        transactions: () => {
-            elements.transactions.container.innerHTML = state.transactions.map(tx => {
-                return `<div class="transaction-row">
-                    <span class="hash">${tx.displayHash}</span>
-                    <span class="type">${tx.type}</span>
-                    <span class="description">${tx.description}</span>
-                    <span class="amount">${tx.amount}</span>
-                    <span class="status ${tx.status.toLowerCase()}">${tx.status}</span>
-                    <span class="timestamp">${utils.formatDate(tx.timestamp, { hour: '2-digit', minute: '2-digit' })}</span>
-                    <span class="block-number">${tx.blockNumber}</span>
-                </div>`;
-            }).join('');
-        },
-        settings: () => {
-            elements.settings.theme.value = state.settings.theme;
-            elements.settings.currency.value = state.settings.currency;
-            elements.settings.language.value = state.settings.language;
-            elements.settings.slippageTolerance.value = state.settings.slippageTolerance;
-            elements.settings.enableSounds.checked = state.settings.enableSounds;
-            elements.settings.autoRefreshInterval.value = state.settings.autoRefreshInterval;
-        },
-        all: () => {
-            render.wallet();
-            render.gas();
-            render.market();
-            render.orderBook();
-            render.swap();
-            render.staking();
-            render.nfts.list();
-            render.transactions();
-            render.settings();
-        }
-    };
-
-    // Initialize Application
-    const init = () => {
-        // Initialize Sound Engine
-        SoundEngine.init();
-
-        // Set up event listeners
-        elements.wallet.connectButton.addEventListener('click', handlers.wallet.connect);
-        document.querySelectorAll('.gas-tier').forEach(tier => {
-            tier.addEventListener('click', () => {
-                handlers.gas.selectTier(tier.getAttribute('data-tier'));
-            });
-        });
-        document.querySelectorAll('.market-pair').forEach(pair => {
-            pair.addEventListener('click', () => {
-                handlers.market.selectPair(pair.getAttribute('data-pair'));
-            });
-        });
-        document.querySelectorAll('.market-timeframe').forEach(timeframe => {
-            timeframe.addEventListener('click', () => {
-                handlers.market.selectTimeframe(timeframe.getAttribute('data-timeframe'));
-            });
-        });
-        document.querySelectorAll('.swap-token-selector').forEach(selector => {
-            selector.addEventListener('change', (e) => {
-                handlers.swap.selectToken(selector.getAttribute('data-type'), e.target.value);
-            });
-        });
-        elements.swap.fromAmount.addEventListener('input', utils.debounce((e) => {
-            handlers.swap.updateAmount('from', e.target.value);
-        }, 500));
-        elements.swap.swapButton.addEventListener('click', handlers.swap.execute);
-        elements.staking.claimButton.addEventListener('click', handlers.staking.claimRewards);
-        elements.settings.theme.addEventListener('change', (e) => {
-            handlers.settings.update('theme', e.target.value);
-        });
-        elements.settings.currency.addEventListener('change', (e) => {
-            handlers.settings.update('currency', e.target.value);
-        });
-        elements.settings.language.addEventListener('change', (e) => {
-            handlers.settings.update('language', e.target.value);
-        });
-        elements.settings.slippageTolerance.addEventListener('change', (e) => {
-            handlers.settings.update('slippageTolerance', e.target.value);
-        });
-        elements.settings.enableSounds.addEventListener('change', (e) => {
-            handlers.settings.update('enableSounds', e.target.checked);
-        });
-        elements.settings.autoRefreshInterval.addEventListener('change', (e) => {
-            handlers.settings.update('autoRefreshInterval', e.target.value);
-        });
-
-        // Initial render
-        render.all();
-
-        // Set up auto-refresh for order book
-        setInterval(handlers.orderBook.update, state.settings.autoRefreshInterval);
-    };
-
-    // Start the application
-    init();
 })();
