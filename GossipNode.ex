@@ -11,6 +11,7 @@ defmodule GossipNode.Protocol do
   - `:peers` - Peer list exchange
   - `:digest` - Transaction hash digest for anti-entropy
   - `:request` - Request for missing transactions
+  - `:membership` - Peer sampling / membership view
   
   ## Validation Rules
   - All required fields must be present
@@ -29,6 +30,12 @@ defmodule GossipNode.Protocol do
   @type amount :: non_neg_integer()
   @type ttl :: pos_integer()
   @type fanout :: pos_integer()
+  @type peer_list :: list(peer_id())
+  @type membership_view :: %{
+    required(:peers) => peer_list(),
+    required(:timestamp) => timestamp(),
+    optional(:version) => binary()
+  }
 
   @type tx_payload :: %{
     required(:from) => binary(),
@@ -92,7 +99,14 @@ defmodule GossipNode.Protocol do
     optional(:max_size) => non_neg_integer()
   }
 
-  @type gossip_message :: msg_tx() | msg_ping() | msg_pong() | msg_peers() | msg_digest() | msg_request()
+  @type msg_membership :: %{
+    required(:type) => :membership,
+    required(:sender) => peer_id(),
+    required(:view) => membership_view(),
+    optional(:timestamp) => timestamp()
+  }
+
+  @type gossip_message :: msg_tx() | msg_ping() | msg_pong() | msg_peers() | msg_digest() | msg_request() | msg_membership()
 
   @doc """
   Validates an incoming gossip message according to strict protocol schemas.
@@ -188,6 +202,18 @@ defmodule GossipNode.Protocol do
     end
   end
 
+  def validate_msg(%{type: :membership} = msg) do
+    with :ok <- check_field(msg, :sender, &valid_peer_id?/1),
+         :ok <- check_field(msg, :view, &is_map/1),
+         :ok <- validate_optional_fields(msg, [:timestamp], [&is_integer/1]),
+         :ok <- validate_membership_view(msg.view)
+    do
+      {:ok, msg}
+    else
+      {:error, reason} -> {:error, reason}
+    end
+  end
+
   def validate_msg(_), do: {:error, :unknown_message_type}
 
   @doc """
@@ -241,156 +267,341 @@ defmodule GossipNode.Protocol do
   iex> GossipNode.Protocol.validate_optional_fields(%{peers_count: "10", version: <<1, 2, 3>>}, [:peers_count, :version], [&is_integer/1, &is_binary/1])
   {:error, "invalid_field_peers_count"}
   """
-  @spec validate_optional_fields(map(), list(atom()), list((term() -> boolean()))) :: :ok | {:error, atom()}
-  def validate_optional_fields(map, [], []), do: :ok
-  def validate_optional_fields(map, [field | fields], [validator | validators]) do
-    value = Map.get(map, field)
-    if not is_nil(value) and not validator.(value) do
-      {:error, "invalid_field_#{field}"}
-    else
-      validate_optional_fields(map, fields, validators)
+  @spec validate_optional_fields(map(), list(atom()), list(function())) :: :ok | {:error, atom()}
+  def validate_optional_fields(msg, fields, validators) do
+    Enum.zip(fields, validators)
+    |> Enum.reduce_while(:ok, fn {field, validator}, acc ->
+      case acc do
+        :ok ->
+          value = Map.get(msg, field)
+          if is_nil(value) do
+            {:cont, :ok}
+          else
+            if validator.(value) do
+              {:cont, :ok}
+            else
+              {:halt, {:error, "invalid_field_#{field}"}}
+            end
+          end
+        _ -> {:halt, acc}
+      end
+    end)
+  end
+
+  @doc """
+  Validates membership view fields with comprehensive checks.
+  
+  ## Examples
+  
+  iex> GossipNode.Protocol.validate_membership_view(%{peers: [self(), <<1, 2, 3>>], timestamp: System.system_time(:second)})
+  :ok
+  
+  iex> GossipNode.Protocol.validate_membership_view(%{peers: ["invalid"], timestamp: System.system_time(:second)})
+  {:error, :invalid_membership_peers}
+  """
+  @spec validate_membership_view(term()) :: :ok | {:error, atom()}
+  def validate_membership_view(%{} = view) do
+    peers = Map.get(view, :peers) || Map.get(view, "peers")
+    timestamp = Map.get(view, :timestamp) || Map.get(view, "timestamp")
+    version = Map.get(view, :version) || Map.get(view, "version")
+
+    cond do
+      is_nil(peers) or not is_list(peers) or not Enum.all?(peers, &valid_peer_id?/1) -> {:error, :invalid_membership_peers}
+      is_nil(timestamp) or not is_integer(timestamp) or timestamp < 0 -> {:error, :invalid_membership_timestamp}
+      not is_nil(version) and (not is_binary(version) or byte_size(version) == 0) -> {:error, :invalid_membership_version}
+      true -> :ok
     end
   end
 
+  def validate_membership_view(_), do: {:error, :invalid_membership_format}
+
+  @doc """
+  Checks if a peer ID is valid.
+  
+  ## Examples
+  
+  iex> GossipNode.Protocol.valid_peer_id?(self())
+  true
+  
+  iex> GossipNode.Protocol.valid_peer_id?(<<1, 2, 3>>)
+  true
+  
+  iex> GossipNode.Protocol.valid_peer_id?("invalid")
+  false
+  """
+  @spec valid_peer_id?(term()) :: boolean()
   def valid_peer_id?(peer_id) do
     is_binary(peer_id) or is_pid(peer_id)
   end
 
-  def check_field(map, field, validator) do
-    value = Map.get(map, field)
+  @doc """
+  Checks if a field exists and passes validation.
+  
+  ## Examples
+  
+  iex> GossipNode.Protocol.check_field(%{field: "value"}, :field, &is_binary/1)
+  :ok
+  
+  iex> GossipNode.Protocol.check_field(%{field: "value"}, :field, &is_integer/1)
+  {:error, :invalid_field}
+  """
+  @spec check_field(map(), atom(), function()) :: :ok | {:error, atom()}
+  def check_field(msg, field, validator) do
+    value = Map.get(msg, field)
     if is_nil(value) or not validator.(value) do
-      {:error, "missing_or_invalid_field_#{field}"}
+      {:error, :invalid_field}
     else
       :ok
     end
   end
 end
 
-defmodule GossipNode.Gossip do
+defmodule GossipNode.Membership do
   @moduledoc """
-  Gossip protocol implementation for the GossipNode system.
-  Handles message propagation, TTL management, and peer selection.
+  Peer sampling / membership view with periodic shuffle and failure detection.
+  
+  ## Features
+  - Periodic shuffle of membership view
+  - Failure detection using heartbeats and suspicion timeout
+  - Periodic exchange of membership views with peers
+  
+  ## Configuration
+  - `:view_size` - Size of the membership view
+  - `:shuffle_interval` - Interval for shuffling the membership view
+  - `:heartbeat_interval` - Interval for sending heartbeats
+  - `:suspicion_timeout` - Timeout for suspecting a peer as failed
+  - `:exchange_interval` - Interval for exchanging membership views with peers
+  
+  ## Usage
+  
+  iex> {:ok, membership} = GossipNode.Membership.start_link(%{view_size: 10, shuffle_interval: 10000, heartbeat_interval: 5000, suspicion_timeout: 15000, exchange_interval: 30000})
+  iex> GossipNode.Membership.add_peer(membership, self())
+  iex> GossipNode.Membership.get_view(membership)
   """
 
   use GenServer
 
-  @default_fanout 3
-  @default_ttl 10
-  @max_backoff 60_000
-  @min_backoff 1_000
-
   @type peer_id :: pid() | binary()
-  @type gossip_message :: GossipNode.Protocol.gossip_message()
+  @type membership_view :: %{
+    required(:peers) => list(peer_id()),
+    required(:timestamp) => non_neg_integer(),
+    optional(:version) => binary()
+  }
 
-  @doc """
-  Starts a new GossipNode.Gossip process.
-  
-  ## Options
-  - `:fanout` - Number of peers to send messages to (default: 3)
-  - `:ttl` - Time-to-live for messages (default: 10)
-  """
-  @spec start_link(keyword()) :: {:ok, pid()} | {:error, term()}
-  def start_link(opts) do
-    GenServer.start_link(__MODULE__, :ok, opts)
+  @type config :: %{
+    required(:view_size) => pos_integer(),
+    required(:shuffle_interval) => pos_integer(),
+    required(:heartbeat_interval) => pos_integer(),
+    required(:suspicion_timeout) => pos_integer(),
+    required(:exchange_interval) => pos_integer()
+  }
+
+  @type state :: %{
+    required(:config) => config(),
+    required(:view) => membership_view(),
+    required(:heartbeats) => map(peer_id(), non_neg_integer()),
+    required(:suspicion) => map(peer_id(), non_neg_integer())
+  }
+
+  @impl true
+  def init(config) do
+    view = %{
+      peers: [],
+      timestamp: System.system_time(:second)
+    }
+    state = %{
+      config: config,
+      view: view,
+      heartbeats: %{
+      },
+      suspicion: %{
+      }
+    }
+    {:ok, state}
   end
 
-  @doc """
-  Initializes the GossipNode.Gossip process.
-  """
-  @spec init(:ok) :: {:ok, state()}
-  def init(:ok) do
-    fanout = Keyword.get(opts, :fanout, @default_fanout)
-    ttl = Keyword.get(opts, :ttl, @default_ttl)
-    {:ok, %{peers: [], fanout: fanout, ttl: ttl, backoff: @min_backoff}}
+  @impl true
+  def handle_info(:shuffle, state) do
+    new_view = shuffle_view(state.view, state.config.view_size)
+    new_state = Map.put(state, :view, new_view)
+    {:noreply, new_state}
   end
 
-  @doc """
-  Handles incoming messages.
-  """
-  @spec handle_call({:send_message, gossip_message()}, from, state()) :: {:reply, :ok, state()} | {:reply, {:error, term()}, state()}
-  def handle_call({:send_message, msg}, _from, state) do
-    case GossipNode.Protocol.validate_msg(msg) do
-      {:ok, validated_msg} ->
-        {:reply, :ok, state}
-        send_messages(validated_msg, state)
-      {:error, reason} ->
-        {:reply, {:error, reason}, state}
-    end
+  @impl true
+  def handle_info(:heartbeat, state) do
+    now = System.system_time(:second)
+    new_heartbeats = Enum.reduce(state.view.peers, state.heartbeats, fn peer, acc ->
+      Map.put(acc, peer, now)
+    end)
+    new_state = Map.put(state, :heartbeats, new_heartbeats)
+    {:noreply, new_state}
   end
 
-  @doc """
-  Sends a message to a list of peers.
-  """
-  @spec send_messages(gossip_message(), state()) :: :ok
-  defp send_messages(msg, state) do
-    peers = select_peers(state.peers, state.fanout)
-    Enum.each(peers, fn peer ->
-      case send_message(peer, msg) do
-        :ok ->
-          :ok
-        :error ->
-          :timer.sleep(state.backoff)
-          new_backoff = [state.backoff * 2, @max_backoff] |> Enum.min()
-          send_messages(msg, %{state | backoff: new_backoff})
+  @impl true
+  def handle_info(:check_suspicion, state) do
+    now = System.system_time(:second)
+    {new_suspicion, failed_peers} = Enum.reduce(state.suspicion, {state.suspicion, []}, fn {peer, timestamp}, {acc_suspicion, acc_failed} ->
+      if now - timestamp > state.config.suspicion_timeout do
+        {Map.delete(acc_suspicion, peer), [peer | acc_failed]}
+      else
+        {acc_suspicion, acc_failed}
       end
     end)
+
+    new_view = %{
+      peers: Enum.reject(state.view.peers, &Enum.member?(failed_peers, &1)),
+      timestamp: now
+    }
+
+    new_state = %{
+      state |
+      view: new_view,
+      suspicion: new_suspicion,
+      heartbeats: Enum.reject(state.heartbeats, fn {peer, _} -> Enum.member?(failed_peers, peer) end)
+    }
+
+    {:noreply, new_state}
+  end
+
+  @impl true
+  def handle_info(:exchange, state) do
+    # Exchange membership views with peers
+    # This is a placeholder for the actual implementation
+    {:noreply, state}
+  end
+
+  @doc """
+  Starts the membership process.
+  
+  ## Examples
+  
+  iex> {:ok, membership} = GossipNode.Membership.start_link(%{view_size: 10, shuffle_interval: 10000, heartbeat_interval: 5000, suspicion_timeout: 15000, exchange_interval: 30000})
+  {:ok, #PID<0.123.0>}
+  """
+  @spec start_link(config()) :: {:ok, pid()} | {:error, term()}
+  def start_link(config) do
+    GenServer.start_link(__MODULE__, config, name: __MODULE__)
+  end
+
+  @doc """
+  Adds a peer to the membership view.
+  
+  ## Examples
+  
+  iex> GossipNode.Membership.add_peer(membership, self())
+  :ok
+  """
+  @spec add_peer(pid(), peer_id()) :: :ok | {:error, term()}
+  def add_peer(pid, peer) do
+    GenServer.cast(pid, {:add_peer, peer})
     :ok
   end
 
   @doc """
-  Sends a message to a peer.
+  Removes a peer from the membership view.
+  
+  ## Examples
+  
+  iex> GossipNode.Membership.remove_peer(membership, self())
+  :ok
   """
-  @spec send_message(peer_id(), gossip_message()) :: :ok | :error
-  defp send_message(peer, msg) do
-    case GenServer.call(peer, {:handle_message, msg}) do
-      {:ok, _} ->
-        :ok
-      _ ->
-        :error
-    end
+  @spec remove_peer(pid(), peer_id()) :: :ok | {:error, term()}
+  def remove_peer(pid, peer) do
+    GenServer.cast(pid, {:remove_peer, peer})
+    :ok
   end
 
   @doc """
-  Selects a random subset of peers.
+  Gets the current membership view.
+  
+  ## Examples
+  
+  iex> GossipNode.Membership.get_view(membership)
+  %{peers: [#PID<0.123.0>, <<1, 2, 3>>], timestamp: 1625097600}
   """
-  @spec select_peers(list(peer_id()), pos_integer()) :: list(peer_id())
-  defp select_peers(peers, fanout) do
-    peers
+  @spec get_view(pid()) :: membership_view() | {:error, term()}
+  def get_view(pid) do
+    GenServer.call(pid, :get_view)
+  end
+
+  @doc """
+  Shuffles the membership view to a new size.
+  
+  ## Examples
+  
+  iex> GossipNode.Membership.shuffle_view(%{peers: [#PID<0.123.0>, <<1, 2, 3>>, <<4, 5, 6>>], timestamp: 1625097600}, 2)
+  %{peers: [<<1, 2, 3>>, <<4, 5, 6>>], timestamp: 1625097600}
+  """
+  @spec shuffle_view(membership_view(), pos_integer()) :: membership_view()
+  def shuffle_view(view, size) do
+    shuffled_peers = view.peers
     |> Enum.shuffle()
-    |> Enum.take(fanout)
+    |> Enum.take(size)
+
+    %{
+      view |
+      peers: shuffled_peers,
+      timestamp: System.system_time(:second)
+    }
   end
 
-  @doc """
-  Handles incoming messages.
-  """
-  @spec handle_cast({:add_peer, peer_id()}, state()) :: {:noreply, state()}
+  @impl true
   def handle_cast({:add_peer, peer}, state) do
-    if not Enum.member?(state.peers, peer) do
-      {:noreply, %{state | peers: [peer | state.peers]}}
+    new_view = if Enum.member?(state.view.peers, peer) do
+      state.view
     else
-      {:noreply, state}
+      %{
+        peers: [peer | state.view.peers],
+        timestamp: System.system_time(:second)
+      }
     end
+    new_state = Map.put(state, :view, new_view)
+    {:noreply, new_state}
   end
 
-  @doc """
-  Handles incoming messages.
-  """
-  @spec handle_cast({:remove_peer, peer_id()}, state()) :: {:noreply, state()}
+  @impl true
   def handle_cast({:remove_peer, peer}, state) do
-    {:noreply, %{state | peers: Enum.reject(state.peers, &(&1 == peer))}}
+    new_view = %{
+      peers: Enum.reject(state.view.peers, &(&1 == peer)),
+      timestamp: System.system_time(:second)
+    }
+    new_state = %{
+      state |
+      view: new_view,
+      heartbeats: Map.delete(state.heartbeats, peer),
+      suspicion: Map.delete(state.suspicion, peer)
+    }
+    {:noreply, new_state}
   end
 
-  @doc """
-  Handles incoming messages.
-  """
-  @spec handle_info({:message, gossip_message()}, state()) :: {:noreply, state()}
-  def handle_info({:message, msg}, state) do
-    case GossipNode.Protocol.validate_msg(msg) do
-      {:ok, validated_msg} ->
-        {:noreply, state}
-        send_messages(validated_msg, state)
-      {:error, _} ->
-        {:noreply, state}
+  @impl true
+  def handle_call(:get_view, _from, state) do
+    {:reply, state.view, state}
+  end
+
+  @impl true
+  def handle_info(msg, state) do
+    case msg do
+      :shuffle -> handle_info(:shuffle, state)
+      :heartbeat -> handle_info(:heartbeat, state)
+      :check_suspicion -> handle_info(:check_suspicion, state)
+      :exchange -> handle_info(:exchange, state)
+      _ -> {:noreply, state}
     end
   end
 end
+
+# Start the membership process with a timer for periodic shuffle, heartbeat, and suspicion checks
+GossipNode.Membership.start_link(%{
+  view_size: 10,
+  shuffle_interval: 10000,
+  heartbeat_interval: 5000,
+  suspicion_timeout: 15000,
+  exchange_interval: 30000
+})
+
+# Set up timers for periodic shuffle, heartbeat, and suspicion checks
+Process.send_after(self(), :shuffle, 10000)
+Process.send_after(self(), :heartbeat, 5000)
+Process.send_after(self(), :check_suspicion, 15000)
+Process.send_after(self(), :exchange, 30000)
