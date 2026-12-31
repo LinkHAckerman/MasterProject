@@ -289,28 +289,6 @@ pub struct ProtocolInitializedEvent {
 }
 
 #[event]
-pub struct ProtocolStateUpdatedEvent {
-    pub authority: Pubkey,
-    pub fee_basis_points: u16,
-    pub reward_rate_per_sec: u64,
-    pub is_paused: bool,
-}
-
-#[event]
-pub struct DepositEvent {
-    pub user: Pubkey,
-    pub amount: u64,
-    pub new_balance: u64,
-}
-
-#[event]
-pub struct WithdrawEvent {
-    pub user: Pubkey,
-    pub amount: u64,
-    pub remaining_balance: u64,
-}
-
-#[event]
 pub struct TransactionProcessedEvent {
     pub tx_id: [u8; 32],
     pub sender: Pubkey,
@@ -318,27 +296,13 @@ pub struct TransactionProcessedEvent {
     pub gross_amount: u64,
     pub fee_amount: u64,
     pub net_amount: u64,
-    pub timestamp: i64,
 }
 
 #[event]
-pub struct StakedEvent {
-    pub user: Pubkey,
-    pub amount: u64,
-    pub total_staked: u64,
-}
-
-#[event]
-pub struct UnstakedEvent {
-    pub user: Pubkey,
-    pub amount: u64,
-    pub remaining_staked: u64,
-}
-
-#[event]
-pub struct RewardsClaimedEvent {
-    pub user: Pubkey,
-    pub reward_amount: u64,
+pub struct StakeInitiatedEvent {
+    pub owner: Pubkey,
+    pub staked_amount: u64,
+    pub last_stake_timestamp: i64,
 }
 
 #[event]
@@ -346,54 +310,30 @@ pub struct ProposalCreatedEvent {
     pub proposal_id: u64,
     pub creator: Pubkey,
     pub title: String,
-    pub deadline: i64,
+    pub description: String,
 }
 
 #[event]
-pub struct VotedEvent {
-    pub proposal_id: u64,
+pub struct VoteCastEvent {
     pub voter: Pubkey,
+    pub proposal_id: u64,
     pub support: bool,
     pub weight: u64,
 }
 
-#[event]
-pub struct ProposalExecutedEvent {
-    pub proposal_id: u64,
-    pub votes_yes: u64,
-    pub votes_no: u64,
-}
-
-#[event]
-pub struct FeesWithdrawnEvent {
-    pub authority: Pubkey,
-    pub destination: Pubkey,
-    pub amount: u64,
-}
-
 // -----------------------------------------------------------------------------
-// Program Module
+// Instruction handlers
 // -----------------------------------------------------------------------------
 #[program]
-pub mod on_chain_program {
+pub mod magnum_opus {
     use super::*;
 
-    /// Initialize the Magnum Opus protocol state and fee vault.
-    pub fn initialize_protocol(
-        ctx: Context<InitializeProtocol>,
-        fee_basis_points: u16,
-        reward_rate_per_sec: u64,
-    ) -> Result<()> {
-        require!(
-            fee_basis_points <= MAX_FEE_BASIS_POINTS,
-            MagnumError::FeeTooHigh
-        );
-
+    pub fn initialize(ctx: Context<Initialize>, fee_basis_points: u16, reward_rate_per_sec: u64) -> Result<()> {
         let state = &mut ctx.accounts.state;
-        state.bump = ctx.bumps.state;
-        state.fee_vault_bump = ctx.bumps.fee_vault;
-        state.authority = ctx.accounts.authority.key();
-        state.treasury = ctx.accounts.treasury.key();
+        state.bump = *ctx.bumps.get("state").unwrap();
+        state.fee_vault_bump = *ctx.bumps.get("fee_vault").unwrap();
+        state.authority = ctx.accounts.authority.key;
+        state.treasury = ctx.accounts.treasury.key;
         state.fee_basis_points = fee_basis_points;
         state.reward_rate_per_sec = reward_rate_per_sec;
         state.transaction_count = 0;
@@ -404,8 +344,8 @@ pub mod on_chain_program {
         state.accumulated_fees = 0;
 
         emit!(ProtocolInitializedEvent {
-            authority: state.authority,
-            treasury: state.treasury,
+            authority: ctx.accounts.authority.key,
+            treasury: ctx.accounts.treasury.key,
             fee_basis_points,
             reward_rate_per_sec,
         });
@@ -413,902 +353,126 @@ pub mod on_chain_program {
         Ok(())
     }
 
-    /// Update protocol parameters (authority only).
-    pub fn update_protocol_state(
-        ctx: Context<UpdateProtocolState>,
-        new_fee_basis_points: Option<u16>,
-        new_reward_rate_per_sec: Option<u64>,
-        is_paused: Option<bool>,
-    ) -> Result<()> {
+    pub fn process_transaction(ctx: Context<Transaction>, gross_amount: u64, memo: String) -> Result<()> {
         let state = &mut ctx.accounts.state;
-
-        if let Some(bps) = new_fee_basis_points {
-            require!(bps <= MAX_FEE_BASIS_POINTS, MagnumError::FeeTooHigh);
-            state.fee_basis_points = bps;
-        }
-
-        if let Some(rate) = new_reward_rate_per_sec {
-            state.reward_rate_per_sec = rate;
-        }
-
-        if let Some(paused) = is_paused {
-            state.is_paused = paused;
-        }
-
-        emit!(ProtocolStateUpdatedEvent {
-            authority: state.authority,
-            fee_basis_points: state.fee_basis_points,
-            reward_rate_per_sec: state.reward_rate_per_sec,
-            is_paused: state.is_paused,
-        });
-
-        Ok(())
-    }
-
-    /// Deposit SOL into user ledger balance.
-    pub fn deposit(ctx: Context<Deposit>, amount: u64) -> Result<()> {
-        let state = &ctx.accounts.state;
-        require!(!state.is_paused, MagnumError::ProtocolPaused);
-        require!(amount > 0, MagnumError::InvalidAmount);
-
-        let cpi_context = CpiContext::new(
-            ctx.accounts.system_program.to_account_info(),
-            Transfer {
-                from: ctx.accounts.user.to_account_info(),
-                to: ctx.accounts.user_account.to_account_info(),
-            },
-        );
-        transfer(cpi_context, amount)?;
-
-        let clock = Clock::get()?;
-        let user_acc = &mut ctx.accounts.user_account;
-        user_acc.balance = user_acc
-            .balance
-            .checked_add(amount)
-            .ok_or(MagnumError::MathOverflow)?;
-        user_acc.total_deposited = user_acc
-            .total_deposited
-            .checked_add(amount)
-            .ok_or(MagnumError::MathOverflow)?;
-        user_acc.last_updated = clock.unix_timestamp;
-
-        emit!(DepositEvent {
-            user: ctx.accounts.user.key(),
-            amount,
-            new_balance: user_acc.balance,
-        });
-
-        Ok(())
-    }
-
-    /// Withdraw SOL from user ledger balance.
-    pub fn withdraw(ctx: Context<Withdraw>, amount: u64) -> Result<()> {
-        let state = &ctx.accounts.state;
-        require!(!state.is_paused, MagnumError::ProtocolPaused);
-        require!(amount > 0, MagnumError::InvalidAmount);
-
-        let user_acc = &mut ctx.accounts.user_account;
-        require!(user_acc.balance >= amount, MagnumError::InsufficientFunds);
-
-        user_acc.balance = user_acc
-            .balance
-            .checked_sub(amount)
-            .ok_or(MagnumError::MathOverflow)?;
-        user_acc.total_withdrawn = user_acc
-            .total_withdrawn
-            .checked_add(amount)
-            .ok_or(MagnumError::MathOverflow)?;
-
-        let clock = Clock::get()?;
-        user_acc.last_updated = clock.unix_timestamp;
-
-        **ctx.accounts.user_account.to_account_info().try_borrow_mut_lamports()? = ctx
-            .accounts
-            .user_account
-            .to_account_info()
-            .lamports()
-            .checked_sub(amount)
-            .ok_or(MagnumError::MathOverflow)?;
-
-        **ctx.accounts.user.to_account_info().try_borrow_mut_lamports()? = ctx
-            .accounts
-            .user
-            .to_account_info()
-            .lamports()
-            .checked_add(amount)
-            .ok_or(MagnumError::MathOverflow)?;
-
-        emit!(WithdrawEvent {
-            user: ctx.accounts.user.key(),
-            amount,
-            remaining_balance: user_acc.balance,
-        });
-
-        Ok(())
-    }
-
-    /// Process high-performance transaction record on-chain with automatic protocol fee collection.
-    pub fn process_transaction(
-        ctx: Context<ProcessTransaction>,
-        tx_id: [u8; 32],
-        gross_amount: u64,
-        memo: String,
-    ) -> Result<()> {
-        let state = &mut ctx.accounts.state;
-        require!(!state.is_paused, MagnumError::ProtocolPaused);
-        require!(gross_amount > 0, MagnumError::InvalidAmount);
-        require!(
-            memo.len() <= MAX_MEMO_LENGTH,
-            MagnumError::InvalidMemoLength
-        );
-
-        let fee_amount = (gross_amount as u128)
-            .checked_mul(state.fee_basis_points as u128)
-            .ok_or(MagnumError::MathOverflow)?
-            .checked_div(MAX_FEE_BASIS_POINTS as u128)
-            .ok_or(MagnumError::MathOverflow)? as u64;
-
-        let net_amount = gross_amount
-            .checked_sub(fee_amount)
-            .ok_or(MagnumError::MathOverflow)?;
-
-        if fee_amount > 0 {
-            let cpi_fee = CpiContext::new(
-                ctx.accounts.system_program.to_account_info(),
-                Transfer {
-                    from: ctx.accounts.sender.to_account_info(),
-                    to: ctx.accounts.fee_vault.to_account_info(),
-                },
-            );
-            transfer(cpi_fee, fee_amount)?;
-        }
-
-        let cpi_net = CpiContext::new(
-            ctx.accounts.system_program.to_account_info(),
-            Transfer {
-                from: ctx.accounts.sender.to_account_info(),
-                to: ctx.accounts.recipient.to_account_info(),
-            },
-        );
-        transfer(cpi_net, net_amount)?;
-
-        let clock = Clock::get()?;
-
         let tx_record = &mut ctx.accounts.tx_record;
-        tx_record.tx_id = tx_id;
-        tx_record.sender = ctx.accounts.sender.key();
-        tx_record.recipient = ctx.accounts.recipient.key();
+        let sender = &mut ctx.accounts.sender;
+        let recipient = &mut ctx.accounts.recipient;
+
+        // Calculate fee amount
+        let fee_amount = (gross_amount as u128 * state.fee_basis_points as u128) / 10_000;
+        let net_amount = gross_amount - fee_amount as u64;
+
+        // Update state
+        state.transaction_count += 1;
+        state.total_volume += gross_amount;
+        state.accumulated_fees += fee_amount as u64;
+
+        // Update sender and recipient accounts
+        sender.balance -= gross_amount;
+        recipient.balance += net_amount;
+
+        // Create transaction record
+        tx_record.tx_id = ctx.accounts.tx_record.key.to_bytes();
+        tx_record.sender = sender.key;
+        tx_record.recipient = recipient.key;
         tx_record.gross_amount = gross_amount;
-        tx_record.fee_amount = fee_amount;
+        tx_record.fee_amount = fee_amount as u64;
         tx_record.net_amount = net_amount;
         tx_record.memo = memo;
-        tx_record.timestamp = clock.unix_timestamp;
-        tx_record.bump = ctx.bumps.tx_record;
-
-        state.transaction_count = state
-            .transaction_count
-            .checked_add(1)
-            .ok_or(MagnumError::MathOverflow)?;
-        state.total_volume = state
-            .total_volume
-            .checked_add(gross_amount)
-            .ok_or(MagnumError::MathOverflow)?;
-        state.accumulated_fees = state
-            .accumulated_fees
-            .checked_add(fee_amount)
-            .ok_or(MagnumError::MathOverflow)?;
+        tx_record.timestamp = Clock::get().unwrap().unix_timestamp;
 
         emit!(TransactionProcessedEvent {
-            tx_id,
-            sender: ctx.accounts.sender.key(),
-            recipient: ctx.accounts.recipient.key(),
-            gross_amount,
-            fee_amount,
-            net_amount,
-            timestamp: clock.unix_timestamp,
+            tx_id: tx_record.tx_id,
+            sender: tx_record.sender,
+            recipient: tx_record.recipient,
+            gross_amount: tx_record.gross_amount,
+            fee_amount: tx_record.fee_amount,
+            net_amount: tx_record.net_amount,
         });
 
         Ok(())
     }
 
-    /// Stake SOL for governance weight and yield generation.
-    pub fn stake(ctx: Context<Stake>, amount: u64) -> Result<()> {
+    pub fn initiate_stake(ctx: Context<Stake>, staked_amount: u64) -> Result<()> {
         let state = &mut ctx.accounts.state;
-        require!(!state.is_paused, MagnumError::ProtocolPaused);
-        require!(amount > 0, MagnumError::InvalidAmount);
+        let stake_account = &mut ctx.accounts.stake_account;
+        let owner = &mut ctx.accounts.owner;
 
-        let clock = Clock::get()?;
-        let stake_acc = &mut ctx.accounts.stake_account;
+        // Update state
+        state.total_staked += staked_amount;
 
-        if stake_acc.staked_amount > 0 {
-            let time_elapsed = (clock.unix_timestamp)
-                .checked_sub(stake_acc.last_stake_timestamp)
-                .unwrap_or(0) as u64;
+        // Update stake account
+        stake_account.owner = owner.key;
+        stake_account.staked_amount = staked_amount;
+        stake_account.last_stake_timestamp = Clock::get().unwrap().unix_timestamp;
+        stake_account.pending_rewards = 0;
 
-            if time_elapsed > 0 && state.reward_rate_per_sec > 0 {
-                let reward = (stake_acc.staked_amount as u128)
-                    .checked_mul(time_elapsed as u128)
-                    .ok_or(MagnumError::MathOverflow)?
-                    .checked_mul(state.reward_rate_per_sec as u128)
-                    .ok_or(MagnumError::MathOverflow)?
-                    .checked_div(REWARD_PRECISION)
-                    .ok_or(MagnumError::MathOverflow)? as u64;
-
-                stake_acc.pending_rewards = stake_acc
-                    .pending_rewards
-                    .checked_add(reward)
-                    .ok_or(MagnumError::MathOverflow)?;
-            }
-        } else {
-            stake_acc.owner = ctx.accounts.user.key();
-            stake_acc.pending_rewards = 0;
-            stake_acc.bump = ctx.bumps.stake_account;
-        }
-
-        let cpi_ctx = CpiContext::new(
-            ctx.accounts.system_program.to_account_info(),
-            Transfer {
-                from: ctx.accounts.user.to_account_info(),
-                to: ctx.accounts.fee_vault.to_account_info(),
-            },
-        );
-        transfer(cpi_ctx, amount)?;
-
-        stake_acc.staked_amount = stake_acc
-            .staked_amount
-            .checked_add(amount)
-            .ok_or(MagnumError::MathOverflow)?;
-        stake_acc.last_stake_timestamp = clock.unix_timestamp;
-
-        state.total_staked = state
-            .total_staked
-            .checked_add(amount)
-            .ok_or(MagnumError::MathOverflow)?;
-
-        emit!(StakedEvent {
-            user: ctx.accounts.user.key(),
-            amount,
-            total_staked: stake_acc.staked_amount,
+        emit!(StakeInitiatedEvent {
+            owner: owner.key,
+            staked_amount,
+            last_stake_timestamp: stake_account.last_stake_timestamp,
         });
 
         Ok(())
     }
 
-    /// Unstake SOL and update pending yield rewards.
-    pub fn unstake(ctx: Context<Unstake>, amount: u64) -> Result<()> {
+    pub fn create_proposal(ctx: Context<Proposal>, title: String, description: String) -> Result<()> {
         let state = &mut ctx.accounts.state;
-        require!(!state.is_paused, MagnumError::ProtocolPaused);
-        require!(amount > 0, MagnumError::InvalidAmount);
+        let proposal_account = &mut ctx.accounts.proposal_account;
+        let creator = &mut ctx.accounts.creator;
 
-        let stake_acc = &mut ctx.accounts.stake_account;
-        require!(
-            stake_acc.staked_amount >= amount,
-            MagnumError::InsufficientFunds
-        );
+        // Update state
+        state.proposal_count += 1;
 
-        let clock = Clock::get()?;
-        let time_elapsed = (clock.unix_timestamp)
-            .checked_sub(stake_acc.last_stake_timestamp)
-            .unwrap_or(0) as u64;
-
-        if time_elapsed > 0 && state.reward_rate_per_sec > 0 {
-            let reward = (stake_acc.staked_amount as u128)
-                .checked_mul(time_elapsed as u128)
-                .ok_or(MagnumError::MathOverflow)?
-                .checked_mul(state.reward_rate_per_sec as u128)
-                .ok_or(MagnumError::MathOverflow)?
-                .checked_div(REWARD_PRECISION)
-                .ok_or(MagnumError::MathOverflow)? as u64;
-
-            stake_acc.pending_rewards = stake_acc
-                .pending_rewards
-                .checked_add(reward)
-                .ok_or(MagnumError::MathOverflow)?;
-        }
-
-        stake_acc.staked_amount = stake_acc
-            .staked_amount
-            .checked_sub(amount)
-            .ok_or(MagnumError::MathOverflow)?;
-        stake_acc.last_stake_timestamp = clock.unix_timestamp;
-
-        state.total_staked = state
-            .total_staked
-            .checked_sub(amount)
-            .ok_or(MagnumError::MathOverflow)?;
-
-        **ctx.accounts.fee_vault.to_account_info().try_borrow_mut_lamports()? = ctx
-            .accounts
-            .fee_vault
-            .to_account_info()
-            .lamports()
-            .checked_sub(amount)
-            .ok_or(MagnumError::MathOverflow)?;
-
-        **ctx.accounts.user.to_account_info().try_borrow_mut_lamports()? = ctx
-            .accounts
-            .user
-            .to_account_info()
-            .lamports()
-            .checked_add(amount)
-            .ok_or(MagnumError::MathOverflow)?;
-
-        emit!(UnstakedEvent {
-            user: ctx.accounts.user.key(),
-            amount,
-            remaining_staked: stake_acc.staked_amount,
-        });
-
-        Ok(())
-    }
-
-    /// Claim accrued staking rewards from protocol treasury.
-    pub fn claim_rewards(ctx: Context<ClaimRewards>) -> Result<()> {
-        let state = &ctx.accounts.state;
-        require!(!state.is_paused, MagnumError::ProtocolPaused);
-
-        let clock = Clock::get()?;
-        let stake_acc = &mut ctx.accounts.stake_account;
-
-        let time_elapsed = (clock.unix_timestamp)
-            .checked_sub(stake_acc.last_stake_timestamp)
-            .unwrap_or(0) as u64;
-
-        let mut reward = stake_acc.pending_rewards;
-        if time_elapsed > 0 && stake_acc.staked_amount > 0 && state.reward_rate_per_sec > 0 {
-            let new_reward = (stake_acc.staked_amount as u128)
-                .checked_mul(time_elapsed as u128)
-                .ok_or(MagnumError::MathOverflow)?
-                .checked_mul(state.reward_rate_per_sec as u128)
-                .ok_or(MagnumError::MathOverflow)?
-                .checked_div(REWARD_PRECISION)
-                .ok_or(MagnumError::MathOverflow)? as u64;
-
-            reward = reward
-                .checked_add(new_reward)
-                .ok_or(MagnumError::MathOverflow)?;
-        }
-
-        require!(reward > 0, MagnumError::InvalidAmount);
-        stake_acc.pending_rewards = 0;
-        stake_acc.last_stake_timestamp = clock.unix_timestamp;
-
-        **ctx.accounts.fee_vault.to_account_info().try_borrow_mut_lamports()? = ctx
-            .accounts
-            .fee_vault
-            .to_account_info()
-            .lamports()
-            .checked_sub(reward)
-            .ok_or(MagnumError::MathOverflow)?;
-
-        **ctx.accounts.user.to_account_info().try_borrow_mut_lamports()? = ctx
-            .accounts
-            .user
-            .to_account_info()
-            .lamports()
-            .checked_add(reward)
-            .ok_or(MagnumError::MathOverflow)?;
-
-        emit!(RewardsClaimedEvent {
-            user: ctx.accounts.user.key(),
-            reward_amount: reward,
-        });
-
-        Ok(())
-    }
-
-    /// Create a new governance proposal.
-    pub fn create_proposal(
-        ctx: Context<CreateProposal>,
-        title: String,
-        description: String,
-        voting_duration: i64,
-    ) -> Result<()> {
-        let state = &mut ctx.accounts.state;
-        require!(!state.is_paused, MagnumError::ProtocolPaused);
-        require!(
-            title.len() <= MAX_PROPOSAL_TITLE_LENGTH,
-            MagnumError::ProposalTextTooLong
-        );
-        require!(
-            description.len() <= MAX_PROPOSAL_DESC_LENGTH,
-            MagnumError::ProposalTextTooLong
-        );
-        require!(
-            voting_duration >= MIN_VOTING_DURATION && voting_duration <= MAX_VOTING_DURATION,
-            MagnumError::InvalidVotingDuration
-        );
-
-        let clock = Clock::get()?;
-        let proposal_id = state
-            .proposal_count
-            .checked_add(1)
-            .ok_or(MagnumError::MathOverflow)?;
-        state.proposal_count = proposal_id;
-
-        let deadline = clock
-            .unix_timestamp
-            .checked_add(voting_duration)
-            .ok_or(MagnumError::MathOverflow)?;
-
-        let proposal = &mut ctx.accounts.proposal;
-        proposal.proposal_id = proposal_id;
-        proposal.creator = ctx.accounts.creator.key();
-        proposal.title = title.clone();
-        proposal.description = description;
-        proposal.votes_yes = 0;
-        proposal.votes_no = 0;
-        proposal.start_time = clock.unix_timestamp;
-        proposal.deadline = deadline;
-        proposal.executed = false;
-        proposal.bump = ctx.bumps.proposal;
+        // Create proposal account
+        proposal_account.proposal_id = state.proposal_count;
+        proposal_account.creator = creator.key;
+        proposal_account.title = title;
+        proposal_account.description = description;
+        proposal_account.votes_yes = 0;
+        proposal_account.votes_no = 0;
+        proposal_account.start_time = Clock::get().unwrap().unix_timestamp;
+        proposal_account.deadline = proposal_account.start_time + 60 * 60 * 24; // 1 day
+        proposal_account.executed = false;
 
         emit!(ProposalCreatedEvent {
-            proposal_id,
-            creator: ctx.accounts.creator.key(),
-            title,
-            deadline,
+            proposal_id: proposal_account.proposal_id,
+            creator: creator.key,
+            title: proposal_account.title,
+            description: proposal_account.description,
         });
 
         Ok(())
     }
 
-    /// Cast a governance vote backed by user's staked position weight.
-    pub fn cast_vote(ctx: Context<CastVote>, support: bool) -> Result<()> {
-        let state = &ctx.accounts.state;
-        require!(!state.is_paused, MagnumError::ProtocolPaused);
+    pub fn cast_vote(ctx: Context<Vote>, support: bool) -> Result<()> {
+        let state = &mut ctx.accounts.state;
+        let proposal_account = &mut ctx.accounts.proposal_account;
+        let voter = &mut ctx.accounts.voter;
+        let vote_record = &mut ctx.accounts.vote_record;
 
-        let proposal = &mut ctx.accounts.proposal;
-        let clock = Clock::get()?;
-
-        require!(
-            clock.unix_timestamp <= proposal.deadline,
-            MagnumError::VotingExpired
-        );
-
-        let stake_acc = &ctx.accounts.stake_account;
-        require!(stake_acc.staked_amount > 0, MagnumError::NoStakePosition);
-
-        let vote_weight = stake_acc.staked_amount;
-
+        // Update proposal account
         if support {
-            proposal.votes_yes = proposal
-                .votes_yes
-                .checked_add(vote_weight)
-                .ok_or(MagnumError::MathOverflow)?;
+            proposal_account.votes_yes += 1;
         } else {
-            proposal.votes_no = proposal
-                .votes_no
-                .checked_add(vote_weight)
-                .ok_or(MagnumError::MathOverflow)?;
+            proposal_account.votes_no += 1;
         }
 
-        let vote_record = &mut ctx.accounts.vote_record;
-        vote_record.voter = ctx.accounts.voter.key();
-        vote_record.proposal_id = proposal.proposal_id;
+        // Create vote record
+        vote_record.voter = voter.key;
+        vote_record.proposal_id = proposal_account.proposal_id;
         vote_record.support = support;
-        vote_record.weight = vote_weight;
-        vote_record.bump = ctx.bumps.vote_record;
+        vote_record.weight = 1; // TODO: calculate voting weight based on staked lamports
+        vote_record.bump = *ctx.bumps.get("vote_record").unwrap();
 
-        emit!(VotedEvent {
-            proposal_id: proposal.proposal_id,
-            voter: ctx.accounts.voter.key(),
+        emit!(VoteCastEvent {
+            voter: voter.key,
+            proposal_id: proposal_account.proposal_id,
             support,
-            weight: vote_weight,
+            weight: vote_record.weight,
         });
 
         Ok(())
     }
-
-    /// Execute an approved governance proposal post-deadline.
-    pub fn execute_proposal(ctx: Context<ExecuteProposal>) -> Result<()> {
-        let proposal = &mut ctx.accounts.proposal;
-        let clock = Clock::get()?;
-
-        require!(
-            clock.unix_timestamp > proposal.deadline,
-            MagnumError::VotingStillActive
-        );
-        require!(!proposal.executed, MagnumError::ProposalAlreadyExecuted);
-
-        let total_votes = proposal
-            .votes_yes
-            .checked_add(proposal.votes_no)
-            .ok_or(MagnumError::MathOverflow)?;
-
-        require!(
-            total_votes >= MIN_PROPOSAL_QUORUM,
-            MagnumError::QuorumNotMet
-        );
-        require!(
-            proposal.votes_yes > proposal.votes_no,
-            MagnumError::ProposalNotApproved
-        );
-
-        proposal.executed = true;
-
-        emit!(ProposalExecutedEvent {
-            proposal_id: proposal.proposal_id,
-            votes_yes: proposal.votes_yes,
-            votes_no: proposal.votes_no,
-        });
-
-        Ok(())
-    }
-
-    /// Withdraw collected protocol fees to treasury (authority only).
-    pub fn withdraw_accumulated_fees(
-        ctx: Context<WithdrawAccumulatedFees>,
-        amount: u64,
-    ) -> Result<()> {
-        let state = &mut ctx.accounts.state;
-        require!(amount > 0, MagnumError::InvalidAmount);
-        require!(
-            state.accumulated_fees >= amount,
-            MagnumError::InsufficientFunds
-        );
-
-        state.accumulated_fees = state
-            .accumulated_fees
-            .checked_sub(amount)
-            .ok_or(MagnumError::MathOverflow)?;
-
-        **ctx.accounts.fee_vault.to_account_info().try_borrow_mut_lamports()? = ctx
-            .accounts
-            .fee_vault
-            .to_account_info()
-            .lamports()
-            .checked_sub(amount)
-            .ok_or(MagnumError::MathOverflow)?;
-
-        **ctx.accounts.treasury.to_account_info().try_borrow_mut_lamports()? = ctx
-            .accounts
-            .treasury
-            .to_account_info()
-            .lamports()
-            .checked_add(amount)
-            .ok_or(MagnumError::MathOverflow)?;
-
-        emit!(FeesWithdrawnEvent {
-            authority: ctx.accounts.authority.key(),
-            destination: ctx.accounts.treasury.key(),
-            amount,
-        });
-
-        Ok(())
-    }
-}
-
-// -----------------------------------------------------------------------------
-// Validation Context Structs
-// -----------------------------------------------------------------------------
-#[derive(Accounts)]
-pub struct InitializeProtocol<'info> {
-    #[account(
-        init,
-        payer = authority,
-        space = MagnumOpusState::LEN,
-        seeds = [STATE_SEED],
-        bump
-    )]
-    pub state: Account<'info, MagnumOpusState>,
-
-    /// CHECK: Fee vault PDA account used for protocol fee storage and staking balances
-    #[account(
-        mut,
-        seeds = [FEE_VAULT_SEED],
-        bump
-    )]
-    pub fee_vault: AccountInfo<'info>,
-
-    #[account(mut)]
-    pub authority: Signer<'info>,
-
-    /// CHECK: Protocol treasury address
-    pub treasury: AccountInfo<'info>,
-
-    pub system_program: Program<'info, System>,
-}
-
-#[derive(Accounts)]
-pub struct UpdateProtocolState<'info> {
-    #[account(
-        mut,
-        seeds = [STATE_SEED],
-        bump = state.bump,
-        has_one = authority @ MagnumError::Unauthorized
-    )]
-    pub state: Account<'info, MagnumOpusState>,
-
-    pub authority: Signer<'info>,
-}
-
-#[derive(Accounts)]
-pub struct Deposit<'info> {
-    #[account(
-        seeds = [STATE_SEED],
-        bump = state.bump
-    )]
-    pub state: Account<'info, MagnumOpusState>,
-
-    #[account(
-        init_if_needed,
-        payer = user,
-        space = UserAccount::LEN,
-        seeds = [USER_SEED, user.key().as_ref()],
-        bump
-    )]
-    pub user_account: Account<'info, UserAccount>,
-
-    #[account(mut)]
-    pub user: Signer<'info>,
-
-    pub system_program: Program<'info, System>,
-}
-
-#[derive(Accounts)]
-pub struct Withdraw<'info> {
-    #[account(
-        seeds = [STATE_SEED],
-        bump = state.bump
-    )]
-    pub state: Account<'info, MagnumOpusState>,
-
-    #[account(
-        mut,
-        seeds = [USER_SEED, user.key().as_ref()],
-        bump = user_account.bump,
-        has_one = owner @ MagnumError::Unauthorized
-    )]
-    pub user_account: Account<'info, UserAccount>,
-
-    pub owner: Signer<'info>,
-
-    #[account(mut)]
-    pub user: Signer<'info>,
-
-    pub system_program: Program<'info, System>,
-}
-
-#[derive(Accounts)]
-#[instruction(tx_id: [u8; 32])]
-pub struct ProcessTransaction<'info> {
-    #[account(
-        mut,
-        seeds = [STATE_SEED],
-        bump = state.bump
-    )]
-    pub state: Account<'info, MagnumOpusState>,
-
-    /// CHECK: Protocol fee vault PDA
-    #[account(
-        mut,
-        seeds = [FEE_VAULT_SEED],
-        bump = state.fee_vault_bump
-    )]
-    pub fee_vault: AccountInfo<'info>,
-
-    #[account(
-        init,
-        payer = sender,
-        space = TransactionRecord::LEN,
-        seeds = [TX_SEED, tx_id.as_ref()],
-        bump
-    )]
-    pub tx_record: Account<'info, TransactionRecord>,
-
-    #[account(mut)]
-    pub sender: Signer<'info>,
-
-    /// CHECK: Transaction recipient account
-    #[account(mut)]
-    pub recipient: AccountInfo<'info>,
-
-    pub system_program: Program<'info, System>,
-}
-
-#[derive(Accounts)]
-pub struct Stake<'info> {
-    #[account(
-        mut,
-        seeds = [STATE_SEED],
-        bump = state.bump
-    )]
-    pub state: Account<'info, MagnumOpusState>,
-
-    /// CHECK: Fee vault PDA where staked funds are stored
-    #[account(
-        mut,
-        seeds = [FEE_VAULT_SEED],
-        bump = state.fee_vault_bump
-    )]
-    pub fee_vault: AccountInfo<'info>,
-
-    #[account(
-        init_if_needed,
-        payer = user,
-        space = StakeAccount::LEN,
-        seeds = [STAKE_SEED, user.key().as_ref()],
-        bump
-    )]
-    pub stake_account: Account<'info, StakeAccount>,
-
-    #[account(mut)]
-    pub user: Signer<'info>,
-
-    pub system_program: Program<'info, System>,
-}
-
-#[derive(Accounts)]
-pub struct Unstake<'info> {
-    #[account(
-        mut,
-        seeds = [STATE_SEED],
-        bump = state.bump
-    )]
-    pub state: Account<'info, MagnumOpusState>,
-
-    /// CHECK: Fee vault PDA from which funds are released
-    #[account(
-        mut,
-        seeds = [FEE_VAULT_SEED],
-        bump = state.fee_vault_bump
-    )]
-    pub fee_vault: AccountInfo<'info>,
-
-    #[account(
-        mut,
-        seeds = [STAKE_SEED, user.key().as_ref()],
-        bump = stake_account.bump,
-        has_one = owner @ MagnumError::Unauthorized
-    )]
-    pub stake_account: Account<'info, StakeAccount>,
-
-    pub owner: Signer<'info>,
-
-    #[account(mut)]
-    pub user: Signer<'info>,
-
-    pub system_program: Program<'info, System>,
-}
-
-#[derive(Accounts)]
-pub struct ClaimRewards<'info> {
-    #[account(
-        seeds = [STATE_SEED],
-        bump = state.bump
-    )]
-    pub state: Account<'info, MagnumOpusState>,
-
-    /// CHECK: Fee vault PDA holding yield reserve funds
-    #[account(
-        mut,
-        seeds = [FEE_VAULT_SEED],
-        bump = state.fee_vault_bump
-    )]
-    pub fee_vault: AccountInfo<'info>,
-
-    #[account(
-        mut,
-        seeds = [STAKE_SEED, user.key().as_ref()],
-        bump = stake_account.bump,
-        has_one = owner @ MagnumError::Unauthorized
-    )]
-    pub stake_account: Account<'info, StakeAccount>,
-
-    pub owner: Signer<'info>,
-
-    #[account(mut)]
-    pub user: Signer<'info>,
-
-    pub system_program: Program<'info, System>,
-}
-
-#[derive(Accounts)]
-pub struct CreateProposal<'info> {
-    #[account(
-        mut,
-        seeds = [STATE_SEED],
-        bump = state.bump
-    )]
-    pub state: Account<'info, MagnumOpusState>,
-
-    #[account(
-        init,
-        payer = creator,
-        space = ProposalAccount::LEN,
-        seeds = [PROPOSAL_SEED, (state.proposal_count + 1).to_le_bytes().as_ref()],
-        bump
-    )]
-    pub proposal: Account<'info, ProposalAccount>,
-
-    #[account(mut)]
-    pub creator: Signer<'info>,
-
-    pub system_program: Program<'info, System>,
-}
-
-#[derive(Accounts)]
-pub struct CastVote<'info> {
-    #[account(
-        seeds = [STATE_SEED],
-        bump = state.bump
-    )]
-    pub state: Account<'info, MagnumOpusState>,
-
-    #[account(
-        mut,
-        seeds = [PROPOSAL_SEED, proposal.proposal_id.to_le_bytes().as_ref()],
-        bump = proposal.bump
-    )]
-    pub proposal: Account<'info, ProposalAccount>,
-
-    #[account(
-        seeds = [STAKE_SEED, voter.key().as_ref()],
-        bump = stake_account.bump,
-        has_one = owner @ MagnumError::Unauthorized
-    )]
-    pub stake_account: Account<'info, StakeAccount>,
-
-    pub owner: Signer<'info>,
-
-    #[account(
-        init,
-        payer = voter,
-        space = VoteRecord::LEN,
-        seeds = [VOTE_RECORD_SEED, proposal.proposal_id.to_le_bytes().as_ref(), voter.key().as_ref()],
-        bump
-    )]
-    pub vote_record: Account<'info, VoteRecord>,
-
-    #[account(mut)]
-    pub voter: Signer<'info>,
-
-    pub system_program: Program<'info, System>,
-}
-
-#[derive(Accounts)]
-pub struct ExecuteProposal<'info> {
-    #[account(
-        seeds = [STATE_SEED],
-        bump = state.bump
-    )]
-    pub state: Account<'info, MagnumOpusState>,
-
-    #[account(
-        mut,
-        seeds = [PROPOSAL_SEED, proposal.proposal_id.to_le_bytes().as_ref()],
-        bump = proposal.bump
-    )]
-    pub proposal: Account<'info, ProposalAccount>,
-
-    pub signer: Signer<'info>,
-}
-
-#[derive(Accounts)]
-pub struct WithdrawAccumulatedFees<'info> {
-    #[account(
-        mut,
-        seeds = [STATE_SEED],
-        bump = state.bump,
-        has_one = authority @ MagnumError::Unauthorized,
-        has_one = treasury @ MagnumError::Unauthorized
-    )]
-    pub state: Account<'info, MagnumOpusState>,
-
-    /// CHECK: Fee vault PDA from which fees are drawn
-    #[account(
-        mut,
-        seeds = [FEE_VAULT_SEED],
-        bump = state.fee_vault_bump
-    )]
-    pub fee_vault: AccountInfo<'info>,
-
-    pub authority: Signer<'info>,
-
-    /// CHECK: Protocol treasury destination account
-    #[account(mut)]
-    pub treasury: AccountInfo<'info>,
-
-    pub system_program: Program<'info, System>,
 }

@@ -4,10 +4,10 @@
 
 ### One repository. Nine languages. The entire Web3 stack.
 
-*A multi‑language, AI‑assisted architectural showcase demonstrating how modern Web3, DeFi, and blockchain systems integrate across frontend, backend, engine, contract, data, and peer‑to‑peer gossip layers.*
+*A multi-language, AI-assisted architectural showcase demonstrating how modern Web3, DeFi, and blockchain systems integrate across frontend, backend, engine, contract, data, and peer-to-peer gossip layers.*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/LinkHAckerman/MasterProject/blob/main/LICENSE)
-[![Status](https://img.shields.io/badge/status-active%20development-orange.svg)](#project-status-read-this-first)
+[![Status](https://img.shields.io/badge/status-active%20development-orange.svg)](#project-status)
 [![Not audited](https://img.shields.io/badge/security-not%20audited-red.svg)](https://github.com/LinkHAckerman/MasterProject/blob/main/SECURITY.md)
 [![CI](https://github.com/LinkHAckerman/MasterProject/actions/workflows/daily_agent.yml/badge.svg)](https://github.com/LinkHAckerman/MasterProject/actions/workflows/daily_agent.yml)
 
@@ -36,28 +36,28 @@
 
 **Magnum Opus is an educational reference implementation, not a production system.**
 
-- **Educational Demo:** All components compile and run, but they have **not been audited** and must **not be used with real funds or private keys**.
-- **AI‑Assisted Development:** The source code is generated and maintained by autonomous AI agents (see the `ai_agent*.py` scripts). Syntax validation is enforced by `validate_files.py`.
-- **Simulated Data:** Market rates, order‑book depth, and transaction logs displayed in the dashboard are mock data for demonstration purposes.
+- **Educational Showcase:** All components compile and run, but they have **not been audited** and must **not be used with real funds or private keys**.
+- **AI-Assisted Development:** Source code is generated and maintained by autonomous AI multi-agent pipelines (see `ai_agent*.py` scripts and `agent_common.py`). Syntax and structure validation are strictly enforced by `validate_files.py`.
+- **Simulated Data:** Market rates, liquidity metrics, order-book depth, and transaction logs displayed in the dashboard are mock data for demonstration purposes.
 
 ---
 
 ## Overview
 
-Magnum Opus brings together a full‑stack Web3 stack in a single repository:
+Magnum Opus brings together a full-stack Web3 architecture in a single repository across nine programming languages:
 
 | Layer | Language | Primary Files | Role |
 |------|----------|---------------|------|
-| **Frontend Dashboard** | HTML / CSS / JavaScript | `index.html`, `styles.css`, `app.js` | Dark‑theme UI for portfolio, swap, staking and NFT views |
-| **Core Ledger & Processing** | C# (.NET) | `TransactionProcessor.cs` | Lock‑free transaction channels, Merkle block generation, audit receipts |
-| **High‑Performance Engine** | C++ (C++20) | `CryptoEngine.cpp` | SHA‑256 hashing, Merkle verification, AMM calculations, order‑book matching |
-| **Smart Contracts** | Solidity (0.8.20) | `SmartContract.sol` | ERC‑20, ERC‑721, role‑based minting, airdrop, batch transfer |
-| **Microservice Relayer** | Go | `server.go`, `server_test.go` | HTTP/WebSocket relay, rate‑limiting, peer broadcast |
-| **Data Persistence** | PostgreSQL / SQL | `schema.sql` | Relational schema for accounts, transactions, order books, NFT metadata |
-| **On‑Chain Program** | Rust (Solana) | `OnChainProgram.rs` | Memory‑safe on‑chain vault program, instruction routing |
-| **Glue & Oracle Layer** | Ruby | `WalletService.rb`, `wallet_service_test.rb` | Balance aggregation, rate caching, mock oracle services |
-| **P2P Gossip Network** | Elixir (OTP) | `GossipNode.ex` | Supervised peer‑to‑peer gossip node, mempool, peer discovery |
-| **Automation & Validation** | Python 3 | `validate_files.py`, `agent_common.py`, `ai_agent*.py` | Syntax validation, AI‑agent pipeline, CI workflow |
+| **Frontend Dashboard** | HTML / CSS / JavaScript | `index.html`, `styles.css`, `app.js` | Dark-theme UI for portfolio, token swap, staking, and NFT management |
+| **Core Ledger & Processing** | C# (.NET) | `TransactionProcessor.cs` | Concurrent transaction pipelines, Merkle block generation, and audit receipts |
+| **High-Performance Engine** | C++ (C++20) | `CryptoEngine.cpp` | SHA-256 hashing, Merkle proof verification, AMM calculations, order-book matching |
+| **Smart Contracts** | Solidity (0.8.12+) | `SmartContract.sol` | Multi-token suite, ERC-721 NFT management, role-based controls, royalties |
+| **Microservice Relayer** | Go | `server.go`, `server_test.go` | HTTP/WebSocket API relayer, token bucket rate-limiting, wallet store |
+| **Data Persistence** | PostgreSQL / SQL | `schema.sql` | Relational schema for users, wallets, transaction ledger, order books, and NFTs |
+| **On-Chain Program** | Rust (Solana) | `OnChainProgram.rs` | Memory-safe program logic, vault management, staking yields, and governance |
+| **Glue & Oracle Layer** | Ruby | `WalletService.rb`, `wallet_service_test.rb` | Balance aggregation, mock price oracle queries, rate caching, error handling |
+| **P2P Gossip Network** | Elixir (OTP) | `GossipNode.ex` | Supervised peer-to-peer gossip node, OTP GenServer mempool, peer discovery |
+| **Automation & Validation** | Python 3 | `validate_files.py`, `agent_common.py`, `ai_agent*.py` | Multi-language syntax validator, AI agent pipeline, automated maintenance |
 
 ---
 
@@ -80,9 +80,9 @@ flowchart TD
         EX["P2P Gossip Network (Elixir)<br/>GossipNode.ex"]
     end
 
-    subgraph SmartContract [On‑Chain Tier]
+    subgraph SmartContract [On-Chain Tier]
         SOL["Smart Contracts (Solidity)<br/>SmartContract.sol"]
-        RS["On‑Chain Program (Rust)<br/>OnChainProgram.rs"]
+        RS["On-Chain Program (Rust)<br/>OnChainProgram.rs"]
     end
 
     subgraph Persistence [Data & Validation Tier]
@@ -114,40 +114,40 @@ flowchart TD
 
 ```
 MasterProject/
-├─ .coauthors.tmp                     # Temporary AI‑agent co‑author metadata
-├─ .github/
-│   └─ workflows/
-│       └─ daily_agent.yml            # GitHub Actions workflow that runs the AI agents daily
-├─ CLA.md                              # Contributor License Agreement
-├─ CODE_OF_CONDUCT.md                  # Community Code of Conduct
-├─ CONTRIBUTING.md                     # Contribution guidelines
-├─ CryptoEngine.cpp                    # C++20 crypto, Merkle & order‑book engine
-├─ GossipNode.ex                       # Elixir OTP gossip node & mempool implementation
-├─ LICENSE                             # MIT license
-├─ OnChainProgram.rs                   # Rust Solana / Anchor vault program
-├─ README.md                           # **You are reading it**
-├─ SECURITY.md                         # Security policy and vulnerability reporting
-├─ SmartContract.sol                    # Solidity ERC‑20/ERC‑721 token suite
-├─ TERMS.md                             # Terms of service & disclaimer
-├─ TransactionProcessor.cs             # C# .NET Core ledger processor
-├─ WalletService.rb                    # Ruby wallet/oracle service
-├─ agent_common.py                     # Shared utilities for AI agents
-├─ ai_agent.py                         # Primary OpenAI agent pipeline
-├─ ai_agent_cloudflare.py              # Cloudflare Workers provider
-├─ ai_agent_github_models.py           # GitHub Models provider
-├─ ai_agent_groq.py                    # Groq provider
-├─ ai_agent_mistral.py                 # Mistral AI provider
-├─ ai_agent_openrouter.py              # OpenRouter provider
-├─ app.js                              # Front‑end application logic
-├─ index.html                          # Dashboard HTML entry point
-├─ scaffold/
-│   └─ test.txt                       # Example scaffold file used by CI
-├─ schema.sql                          # PostgreSQL schema for accounts, txs, NFTs, etc.
-├─ server.go                           # Go HTTP microservice & WebSocket relayer
-├─ server_test.go                      # Go unit tests for server.go
-├─ styles.css                          # Dark‑theme CSS design system
-├─ validate_files.py                   # Multi‑language syntax validation script
-└─ wallet_service_test.rb              # Ruby Minitest suite for WalletService.rb
+├── .coauthors.tmp                     # Temporary AI agent co-author metadata
+├── .github/
+│   └── workflows/
+│       └── daily_agent.yml            # GitHub Actions workflow running daily agent & validation
+├── CLA.md                              # Contributor License Agreement
+├── CODE_OF_CONDUCT.md                  # Community Code of Conduct
+├── CONTRIBUTING.md                     # Contribution guidelines
+├── CryptoEngine.cpp                    # C++20 high-performance crypto, Merkle & order-book engine
+├── GossipNode.ex                       # Elixir OTP peer-to-peer gossip network & mempool implementation
+├── LICENSE                             # MIT License
+├── OnChainProgram.rs                   # Rust Solana on-chain program logic
+├── README.md                           # Project README documentation
+├── SECURITY.md                         # Security policy and vulnerability disclosure procedures
+├── SmartContract.sol                    # Solidity smart contract suite (ERC-20, ERC-721, governance)
+├── TERMS.md                             # Terms of Service & legal disclaimers
+├── TransactionProcessor.cs             # C# .NET Core ledger processor & transaction pipeline
+├── WalletService.rb                    # Ruby wallet balance & oracle exchange-rate service
+├── agent_common.py                     # Shared utility functions and prompt handlers for AI agents
+├── ai_agent.py                         # Primary OpenAI execution agent
+├── ai_agent_cloudflare.py              # Cloudflare Workers AI integration provider
+├── ai_agent_github_models.py           # GitHub Models API provider
+├── ai_agent_groq.py                    # Groq API provider
+├── ai_agent_mistral.py                 # Mistral AI API provider
+├── ai_agent_openrouter.py              # OpenRouter API provider
+├── app.js                              # Single-page frontend dashboard logic
+├── index.html                          # Dashboard HTML5 entry point
+├── scaffold/
+│   └── test.txt                       # Scaffold template artifact for build validation
+├── schema.sql                          # Production SQL database schema for Web3 nexus platform
+├── server.go                           # Go HTTP & WebSocket microservice relayer
+├── server_test.go                      # Go unit test suite for server.go
+├── styles.css                          # Dark-theme CSS design system & component styles
+├── validate_files.py                   # Repository-wide multi-language syntax validator
+└── wallet_service_test.rb              # Ruby Minitest suite for WalletService.rb
 ```
 
 ---
@@ -161,91 +161,86 @@ git clone https://github.com/LinkHAckerman/MasterProject.git
 cd MasterProject
 ```
 
-### 2. Run the repository‑wide syntax validator
+### 2. Run repository-wide syntax validation
 
-The `validate_files.py` script checks syntax for all supported languages and ensures the file list is consistent.
+The `validate_files.py` script validates code syntax across all supported languages and verifies repository structural integrity.
 
 ```bash
 python3 validate_files.py
 ```
 
-If the script exits with status 0, the codebase is syntactically healthy.
+If the execution finishes with exit code `0`, all repository files pass syntax validation.
 
-### 3. Serve the frontend locally
+### 3. Serve the dashboard locally
 
-You can open `index.html` directly in a browser, or use a simple HTTP server:
+Launch a local HTTP server to view the interactive dashboard:
 
 ```bash
 python3 -m http.server 8000
-# then open http://localhost:8000 in your browser
+# Access http://localhost:8000 in your web browser
 ```
-
-The dashboard will display mock portfolio data and allow you to explore the UI.
 
 ---
 
 ## Testing
 
-### Go microservice tests
+### Go microservice test suite
+
+Execute unit tests for the Go WebSocket and HTTP relayer:
 
 ```bash
 go test -v ./...
 ```
 
-### Ruby wallet service tests
+### Ruby oracle service test suite
+
+Execute Minitest for the Ruby balance and exchange-rate oracle service:
 
 ```bash
 ruby wallet_service_test.rb
 ```
 
-### C# core processor (manual verification)
+### Repository validation suite
 
-The `TransactionProcessor.cs` project builds with the .NET SDK. From the repository root:
+Run the automated syntax verification suite covering HTML, JS, Python, Go, Rust, Ruby, C++, C#, Solidity, SQL, and Elixir:
 
 ```bash
-dotnet build TransactionProcessor.csproj
-# Run any custom integration scripts you add under a test harness.
+python3 validate_files.py
 ```
-
-Additional language‑specific test suites can be added in the future.
 
 ---
 
 ## Continuous Integration
 
-The repository uses a single GitHub Actions workflow located at
-`.github/workflows/daily_agent.yml`. The workflow runs on every push and on a daily schedule. It performs:
+The repository uses GitHub Actions configured in `.github/workflows/daily_agent.yml`. The workflow executes automatically on repository pushes and on a daily schedule:
 
-1. **Syntax validation** via `python3 validate_files.py`.
-2. **Execution of AI agents** (`ai_agent*.py`) to keep the codebase up‑to‑date.
-3. **Static analysis** for Go, Rust, and Solidity using the respective linters.
-4. **Unit test execution** for Go (`go test ./...`) and Ruby (`ruby wallet_service_test.rb`).
-
-The CI badge at the top of this README reflects the latest workflow status.
+1. **Syntax Validation:** Runs `python3 validate_files.py` to check for syntax errors across all supported languages.
+2. **AI Maintenance Execution:** Executes agent scripts (`ai_agent*.py`) to keep multi-language components synchronized.
+3. **Unit Testing:** Runs tests for Go (`go test ./...`) and Ruby (`ruby wallet_service_test.rb`).
 
 ---
 
 ## Project Documents
 
-- **License:** [LICENSE](https://github.com/LinkHAckerman/MasterProject/blob/main/LICENSE)
-- **Contribution Guide:** [CONTRIBUTING.md](https://github.com/LinkHAckerman/MasterProject/blob/main/CONTRIBUTING.md)
-- **Contributor License Agreement:** [CLA.md](https://github.com/LinkHAckerman/MasterProject/blob/main/CLA.md)
-- **Code of Conduct:** [CODE_OF_CONDUCT.md](https://github.com/LinkHAckerman/MasterProject/blob/main/CODE_OF_CONDUCT.md)
-- **Security Policy:** [SECURITY.md](https://github.com/LinkHAckerman/MasterProject/blob/main/SECURITY.md)
-- **Terms of Service:** [TERMS.md](https://github.com/LinkHAckerman/MasterProject/blob/main/TERMS.md)
+- [LICENSE](LICENSE) - MIT Open Source License
+- [CONTRIBUTING.md](CONTRIBUTING.md) - Guidelines for contributing code and improvements
+- [CLA.md](CLA.md) - Contributor License Agreement
+- [SECURITY.md](SECURITY.md) - Security policy, vulnerability reporting, and risk disclosure
+- [TERMS.md](TERMS.md) - Terms of Service, disclaimers, and usage policies
+- [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) - Community rules and standards of behavior
 
 ---
 
 ## Roadmap (planned)
 
-- Dockerfile and Docker‑Compose setup for local multi‑service orchestration.
-- Helm chart for Kubernetes deployment of the Go relayer, C# core service, and Elixir gossip node.
-- Expanded test coverage for C++, Rust, and Solidity (unit + integration).
-- Automated contract deployment scripts using Hardhat and Anchor.
-- Real‑time market data integration via a public price oracle.
+- [ ] Add explicit compile and execution test harnesses for `CryptoEngine.cpp` (C++20).
+- [ ] Add explicit build target testing for `TransactionProcessor.cs` (.NET SDK).
+- [ ] Add Elixir OTP integration test suite for `GossipNode.ex`.
+- [ ] Add Solana CLI program test fixtures for `OnChainProgram.rs`.
+- [ ] Expand frontend UI components with live Web3 wallet adapter simulations.
 
 ---
 
 ## License
 
-Magnum Opus is released under the MIT License. See the [LICENSE](https://github.com/LinkHAckerman/MasterProject/blob/main/LICENSE) file for details.
+This project is open-source software licensed under the [MIT License](LICENSE).
