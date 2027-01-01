@@ -202,13 +202,11 @@
             if (this.ctx.state === 'suspended') {
                 this.ctx.resume();
             }
-
             const now = this.ctx.currentTime;
             const osc = this.ctx.createOscillator();
             const gain = this.ctx.createGain();
             osc.connect(gain);
             gain.connect(this.ctx.destination);
-
             if (type === 'click') {
                 osc.type = 'sine';
                 osc.frequency.setValueAtTime(800, now);
@@ -220,133 +218,170 @@
             } else if (type === 'success') {
                 osc.type = 'triangle';
                 osc.frequency.setValueAtTime(523.25, now); // C5
-                osc.frequency.setValueAtTime(659.25, now + 0.08); // E5
-                osc.frequency.setValueAtTime(783.99, now + 0.16); // G5
+                osc.frequency.linearRampToValueAtTime(659.25, now + 0.08); // E5
+                osc.frequency.linearRampToValueAtTime(783.99, now + 0.16); // G5
                 gain.gain.setValueAtTime(0.1, now);
                 gain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
                 osc.start(now);
                 osc.stop(now + 0.3);
-            } else {
-                // simple fallback beep
+            } else if (type === 'error') {
                 osc.type = 'square';
-                osc.frequency.setValueAtTime(440, now);
-                gain.gain.setValueAtTime(0.05, now);
-                gain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+                osc.frequency.setValueAtTime(200, now);
+                gain.gain.setValueAtTime(0.12, now);
+                gain.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
                 osc.start(now);
-                osc.stop(now + 0.1);
+                osc.stop(now + 0.2);
             }
         }
     };
 
-    // Utility: format numbers with fixed decimals and commas
+    // Utility Functions
     function formatNumber(num, decimals = 2) {
-        if (typeof num !== 'number') return num;
-        return num.toLocaleString(undefined, { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+        return Number(num).toLocaleString(undefined, { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
+    }
+    function timeAgo(ts) {
+        const diff = Date.now() - ts;
+        const sec = Math.floor(diff / 1000);
+        if (sec < 60) return sec + 's ago';
+        const min = Math.floor(sec / 60);
+        if (min < 60) return min + 'm ago';
+        const hrs = Math.floor(min / 60);
+        if (hrs < 24) return hrs + 'h ago';
+        const days = Math.floor(hrs / 24);
+        return days + 'd ago';
     }
 
-    // Update wallet UI (balances, address, token list)
-    function updateWalletUI() {
-        const addrEl = document.getElementById('wallet-address');
-        if (addrEl) addrEl.textContent = state.wallet.shortAddress;
-
-        const balEl = document.getElementById('wallet-balance');
-        if (balEl) balEl.textContent = `${formatNumber(state.wallet.balanceEth, 4)} ETH`;
-
-        const tokenContainer = document.getElementById('token-list');
-        if (tokenContainer) {
-            tokenContainer.innerHTML = '';
-            state.wallet.tokens.forEach(tok => {
-                const div = document.createElement('div');
-                div.className = 'token-item';
-                div.innerHTML = `<span class="token-symbol">${tok.symbol}</span> <span class="token-balance">${formatNumber(tok.balance, 4)}</span> <span class="token-price">$${formatNumber(tok.price, 2)}</span>`;
-                tokenContainer.appendChild(div);
+    // Rendering Functions
+    function renderWalletInfo() {
+        const el = document.getElementById('wallet-info');
+        if (!el) return;
+        const w = state.wallet;
+        el.innerHTML = `
+            <div class="address"><span>${w.shortAddress}</span> <button id="copy-address" class="btn btn-sm">Copy</button></div>
+            <div class="balances">
+                ${w.tokens.map(t => `<div class="token"><span class="icon">${t.icon}</span> <span class="symbol">${t.symbol}</span> <span class="balance">${formatNumber(t.balance, t.decimals > 6 ? 4 : 2)}</span> <span class="price">$${formatNumber(t.balance * t.price)}</span></div>`).join('')}
+            </div>
+        `;
+        document.getElementById('copy-address').addEventListener('click', () => {
+            navigator.clipboard.writeText(w.address).then(() => {
+                SoundEngine.play('success');
+                alert('Address copied to clipboard');
+            }).catch(() => {
+                SoundEngine.play('error');
+                alert('Failed to copy address');
             });
-        }
+        });
     }
 
-    // Update market UI (price, change, chart placeholder)
-    function updateMarketUI() {
-        const priceEl = document.getElementById('market-price');
-        if (priceEl) priceEl.textContent = `$${formatNumber(state.market.price, 2)}`;
-        const changeEl = document.getElementById('market-change');
-        if (changeEl) {
-            const sign = state.market.change24h >= 0 ? '+' : '';
-            changeEl.textContent = `${sign}${formatNumber(state.market.change24h, 2)}%`;
-            changeEl.style.color = state.market.change24h >= 0 ? '#4caf50' : '#f44336';
-        }
-        // Simple chart mock: just update a placeholder text
-        const chartEl = document.getElementById('market-chart');
-        if (chartEl) chartEl.textContent = `Latest price: $${formatNumber(state.market.price, 2)} (updated ${new Date().toLocaleTimeString()})`;
+    function renderMarketSummary() {
+        const el = document.getElementById('market-summary');
+        if (!el) return;
+        const m = state.market;
+        el.innerHTML = `
+            <div class="pair">${m.selectedPair}</div>
+            <div class="price">$${formatNumber(m.price)}</div>
+            <div class="change ${m.change24h >= 0 ? 'up' : 'down'}">${m.change24h.toFixed(2)}%</div>
+            <div class="volume">24h Vol: ${formatNumber(m.volume24h, 0)}</div>
+        `;
     }
 
-    // Render recent transactions list
+    function renderOrderBook() {
+        const bidsEl = document.getElementById('orderbook-bids');
+        const asksEl = document.getElementById('orderbook-asks');
+        if (!bidsEl || !asksEl) return;
+        const { bids, asks, spread } = state.orderBook;
+        bidsEl.innerHTML = bids.map(b => `<tr><td>${formatNumber(b.price, 2)}</td><td>${formatNumber(b.amount, 4)}</td><td>${formatNumber(b.total, 2)}</td></tr>`).join('');
+        asksEl.innerHTML = asks.map(a => `<tr><td>${formatNumber(a.price, 2)}</td><td>${formatNumber(a.amount, 4)}</td><td>${formatNumber(a.total, 2)}</td></tr>`).join('');
+        const spreadEl = document.getElementById('orderbook-spread');
+        if (spreadEl) spreadEl.textContent = `Spread: ${formatNumber(spread, 2)}`;
+    }
+
     function renderTransactions() {
-        const txContainer = document.getElementById('tx-list');
-        if (!txContainer) return;
-        txContainer.innerHTML = '';
-        state.transactions.slice().reverse().forEach(tx => {
-            const div = document.createElement('div');
-            div.className = 'tx-item';
-            const date = new Date(tx.timestamp).toLocaleString();
-            div.innerHTML = `
-                <div class="tx-hash">${tx.displayHash}</div>
-                <div class="tx-type">${tx.type}</div>
-                <div class="tx-amount">${tx.amount}</div>
-                <div class="tx-status ${tx.status.toLowerCase()}">${tx.status}</div>
-                <div class="tx-time">${date}</div>
-            `;
-            txContainer.appendChild(div);
-        });
+        const el = document.getElementById('tx-list');
+        if (!el) return;
+        const rows = state.transactions.map(tx => `
+            <tr class="${tx.status.toLowerCase()}">
+                <td>${tx.displayHash}</td>
+                <td>${tx.type}</td>
+                <td>${tx.description}</td>
+                <td>${tx.amount}</td>
+                <td>${tx.status}</td>
+                <td>${timeAgo(tx.timestamp)}</td>
+                <td>#${tx.blockNumber}</td>
+            </tr>`).join('');
+        el.innerHTML = rows;
     }
 
-    // Copy wallet address to clipboard
-    function copyAddress() {
-        navigator.clipboard.writeText(state.wallet.address).then(() => {
-            const toast = document.createElement('div');
-            toast.className = 'toast success';
-            toast.textContent = 'Address copied to clipboard!';
-            document.body.appendChild(toast);
-            setTimeout(() => toast.remove(), 2000);
-        }).catch(err => {
-            console.error('Clipboard copy failed', err);
-        });
+    function renderNFTGallery() {
+        const el = document.getElementById('nft-gallery');
+        if (!el) return;
+        const items = state.nfts.map(n => `
+            <div class="nft-card" data-id="${n.id}">
+                <img src="${n.image}" alt="${n.name}" />
+                <div class="info">
+                    <h4>${n.name}</h4>
+                    <p>${n.collection}</p>
+                    <p>Price: ${n.price}</p>
+                    <p>Rarity: ${n.rarity}</p>
+                </div>
+            </div>`).join('');
+        el.innerHTML = items;
     }
 
-    // Toggle dark/light theme
-    function toggleTheme() {
+    // Theme Toggle
+    function applyTheme() {
         const root = document.documentElement;
         if (state.settings.theme === 'dark') {
-            state.settings.theme = 'light';
-            root.classList.remove('theme-dark');
-            root.classList.add('theme-light');
+            root.classList.add('dark');
+            root.classList.remove('light');
         } else {
-            state.settings.theme = 'dark';
-            root.classList.remove('theme-light');
-            root.classList.add('theme-dark');
+            root.classList.add('light');
+            root.classList.remove('dark');
         }
     }
+    function initThemeToggle() {
+        const btn = document.getElementById('theme-toggle');
+        if (!btn) return;
+        btn.addEventListener('click', () => {
+            state.settings.theme = state.settings.theme === 'dark' ? 'light' : 'dark';
+            applyTheme();
+            SoundEngine.play('click');
+        });
+    }
 
-    // Attach DOM event listeners after content is loaded
-    document.addEventListener('DOMContentLoaded', () => {
-        updateWalletUI();
-        updateMarketUI();
+    // Auto Refresh
+    let refreshTimer = null;
+    function startAutoRefresh() {
+        if (refreshTimer) clearInterval(refreshTimer);
+        refreshTimer = setInterval(() => {
+            // In a real app we'd fetch fresh data; here we just re-render to simulate.
+            renderAll();
+        }, state.settings.autoRefreshInterval);
+    }
+
+    // Master render function
+    function renderAll() {
+        renderWalletInfo();
+        renderMarketSummary();
+        renderOrderBook();
         renderTransactions();
+        renderNFTGallery();
+    }
 
-        const copyBtn = document.getElementById('copy-address');
-        if (copyBtn) copyBtn.addEventListener('click', () => { copyAddress(); SoundEngine.play('click'); });
+    // Initialization
+    function init() {
+        applyTheme();
+        initThemeToggle();
+        renderAll();
+        startAutoRefresh();
+        // Example of playing a click sound on page load for UI feedback
+        SoundEngine.play('click');
+    }
 
-        const themeToggle = document.getElementById('theme-toggle');
-        if (themeToggle) themeToggle.addEventListener('click', () => { toggleTheme(); SoundEngine.play('click'); });
-    });
-
-    // Periodic market price refresh based on settings.autoRefreshInterval
-    setInterval(() => {
-        // Simulate a small random price drift
-        const drift = (Math.random() - 0.5) * 0.02; // +/-1%
-        state.market.price = +(state.market.price * (1 + drift)).toFixed(2);
-        // Simulate 24h change update
-        state.market.change24h = +(state.market.change24h + drift * 100).toFixed(2);
-        updateMarketUI();
-    }, state.settings.autoRefreshInterval);
-
+    // Wait for DOM ready
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', init);
+    } else {
+        init();
+    }
 })();

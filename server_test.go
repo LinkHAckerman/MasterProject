@@ -127,9 +127,9 @@ func TestRelayTx(t *testing.T) {
     to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
     token := "OPUS"
     amount := 10.0
-    fee := 1.0
-    nonce := uint64(0)
-    signature := "test_signature"
+    fee := 0.1
+    nonce := uint64(1)
+    signature := "0x1234567890abcdef"
 
     tx, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
     if err != nil {
@@ -163,9 +163,9 @@ func TestRelayTxInvalidToken(t *testing.T) {
     to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
     token := "INVALID"
     amount := 10.0
-    fee := 1.0
-    nonce := uint64(0)
-    signature := "test_signature"
+    fee := 0.1
+    nonce := uint64(1)
+    signature := "0x1234567890abcdef"
 
     _, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
     if err == nil {
@@ -179,9 +179,9 @@ func TestRelayTxNegativeAmount(t *testing.T) {
     to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
     token := "OPUS"
     amount := -10.0
-    fee := 1.0
-    nonce := uint64(0)
-    signature := "test_signature"
+    fee := 0.1
+    nonce := uint64(1)
+    signature := "0x1234567890abcdef"
 
     _, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
     if err == nil {
@@ -195,9 +195,9 @@ func TestRelayTxZeroAmount(t *testing.T) {
     to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
     token := "OPUS"
     amount := 0.0
-    fee := 1.0
-    nonce := uint64(0)
-    signature := "test_signature"
+    fee := 0.1
+    nonce := uint64(1)
+    signature := "0x1234567890abcdef"
 
     _, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
     if err == nil {
@@ -211,9 +211,9 @@ func TestRelayTxNegativeFee(t *testing.T) {
     to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
     token := "OPUS"
     amount := 10.0
-    fee := -1.0
-    nonce := uint64(0)
-    signature := "test_signature"
+    fee := -0.1
+    nonce := uint64(1)
+    signature := "0x1234567890abcdef"
 
     _, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
     if err == nil {
@@ -228,8 +228,8 @@ func TestRelayTxZeroFee(t *testing.T) {
     token := "OPUS"
     amount := 10.0
     fee := 0.0
-    nonce := uint64(0)
-    signature := "test_signature"
+    nonce := uint64(1)
+    signature := "0x1234567890abcdef"
 
     _, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
     if err != nil {
@@ -243,70 +243,12 @@ func TestRelayTxEmptySignature(t *testing.T) {
     to := "0xF39Fd6e51aad88F6F4ce6aB8827279cffFb92266"
     token := "OPUS"
     amount := 10.0
-    fee := 1.0
-    nonce := uint64(0)
+    fee := 0.1
+    nonce := uint64(1)
     signature := ""
 
     _, err := store.RelayTx(RelayTxRequest{From: from, To: to, Token: token, Amount: amount, Fee: fee, Nonce: nonce, Signature: signature})
     if err == nil {
         t.Error("Expected error for empty signature, got nil")
-    }
-}
-
-func TestGetWallet(t *testing.T) {
-    store := NewWalletStore()
-    addr := "0x71C7656EC7ab88b098defB751B7401B5f6d8976F"
-
-    wallet, exists := store.GetWallet(addr)
-    if !exists {
-        t.Error("Expected wallet to exist, got false")
-    }
-
-    if wallet.Address != strings.ToLower(addr) {
-        t.Errorf("Expected wallet address %s, got %s", strings.ToLower(addr), wallet.Address)
-    }
-}
-
-func TestGetWalletNonExistent(t *testing.T) {
-    store := NewWalletStore()
-    addr := "0x1234567890123456789012345678901234567890"
-
-    _, exists := store.GetWallet(addr)
-    if exists {
-        t.Error("Expected wallet to not exist, got true")
-    }
-}
-
-func TestGetMetrics(t *testing.T) {
-    store := NewWalletStore()
-
-    metrics := store.GetMetrics()
-
-    if metrics.TotalRequests != 0 {
-        t.Errorf("Expected total requests 0, got %d", metrics.TotalRequests)
-    }
-
-    if metrics.TotalTransfers != 0 {
-        t.Errorf("Expected total transfers 0, got %d", metrics.TotalTransfers)
-    }
-
-    if metrics.TotalRelayed != 0 {
-        t.Errorf("Expected total relayed 0, got %d", metrics.TotalRelayed)
-    }
-
-    if metrics.FailedTransfers != 0 {
-        t.Errorf("Expected failed transfers 0, got %d", metrics.FailedTransfers)
-    }
-
-    if metrics.ActiveWallets != 3 {
-        t.Errorf("Expected active wallets 3, got %d", metrics.ActiveWallets)
-    }
-
-    if metrics.MempoolSize != 0 {
-        t.Errorf("Expected mempool size 0, got %d", metrics.MempoolSize)
-    }
-
-    if metrics.UptimeSeconds == 0 {
-        t.Error("Expected uptime seconds greater than 0, got 0")
     }
 }

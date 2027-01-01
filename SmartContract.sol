@@ -1,104 +1,115 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.12;
 
+import "@openzeppelin/contracts/token/ERC721/ERC721.sol";
+import "@openzeppelin/contracts/token/ERC721/extensions/ERC721Enumerable.sol";
+import "@openzeppelin/contracts/token/ERC721/extensions/ERC721URIStorage.sol";
+import "@openzeppelin/contracts/token/ERC2981/ERC2981.sol";
 import "@openzeppelin/contracts/access/Ownable.sol";
-import "@openzeppelin/contracts/math/SafeMath.sol";
 import "@openzeppelin/contracts/security/Pausable.sol";
+import "@openzeppelin/contracts/utils/Strings.sol";
 
-contract MyNFT is
-    Ownable,
-    Pausable,
-    ERC721,
-    ERC721Enumerable,
-    ERC721URIStorage,
-    ERC165,
-    ERC998RoyaltyFreeReceiver,
-    ERC998Receiver
-{
-    using SafeMath for uint256;
+/**
+ * @title MyNFT
+ * @dev ERC721 NFT with enumerable, URI storage, royalty (ERC2981), and minting with payment.
+ */
+contract MyNFT is ERC721, ERC721Enumerable, ERC721URIStorage, ERC2981, Ownable, Pausable {
+    using Strings for uint256;
 
-    // Set max supply of tokens
-    uint256 public constant MAX_SUPPLY = 1000000;
+    uint256 public constant MAX_SUPPLY = 1_000_000;
+    uint256 public constant MINT_PRICE = 0.05 ether;
+    uint256 public totalMinted;
 
-    // Set name and symbol of the NFT
     string public constant name = "MyNFT";
     string public constant symbol = "MNT";
 
-    // Set constructor variables
-    constructor() {
-        _name(name);
-        _symbol(symbol);
+    /**
+     * @dev Constructor sets token name, symbol, and default royalty.
+     */
+    constructor() ERC721(name, symbol) {
+        // Default royalty: 5% to contract owner
+        _setDefaultRoyalty(msg.sender, 500); // 500 basis points = 5%
     }
 
-    // Set function to mint new tokens
-    function mint(address to, uint256 amount) external onlyOwner {
-        require(totalSupply() + amount <= MAX_SUPPLY, "Max supply exceeded");
-        _mint(to, amount);
+    /**
+     * @dev Mint `amount` tokens to `to`. Requires payment of MINT_PRICE per token.
+     * @param to Recipient address.
+     * @param amount Number of tokens to mint.
+     */
+    function mint(address to, uint256 amount) external payable onlyOwner whenNotPaused {
+        require(totalMinted + amount <= MAX_SUPPLY, "Max supply exceeded");
+        require(msg.value >= amount * MINT_PRICE, "Insufficient payment");
+
+        for (uint256 i = 0; i < amount; i++) {
+            uint256 tokenId = totalMinted + 1;
+            _mint(to, tokenId);
+            // Example metadata URI; replace with actual logic as needed
+            _setTokenURI(tokenId, string(abi.encodePacked("https://api.magnusopus.com/metadata/", tokenId.toString())));
+            totalMinted++;
+        }
     }
 
-    // Set function to transfer tokens
-    function transferFrom(address from, address to, uint256 tokenId) external override {
-        _transferFrom(from, to, tokenId);
+    /**
+     * @dev Set royalty for a specific token.
+     * @param tokenId Token ID.
+     * @param receiver Royalty receiver address.
+     * @param royaltyFraction Royalty fraction in basis points.
+     */
+    function setTokenRoyalty(uint256 tokenId, address receiver, uint96 royaltyFraction) external onlyOwner {
+        require(_exists(tokenId), "Nonexistent token");
+        _setTokenRoyalty(tokenId, receiver, royaltyFraction);
     }
 
-    // Set function to set token URI
-    function setTokenURI(uint256 tokenId, string memory _uri) external onlyOwner {
-        _setTokenURI(tokenId, _uri);
+    /**
+     * @dev Set default royalty for all tokens.
+     * @param receiver Royalty receiver address.
+     * @param royaltyFraction Royalty fraction in basis points.
+     */
+    function setDefaultRoyalty(address receiver, uint96 royaltyFraction) external onlyOwner {
+        _setDefaultRoyalty(receiver, royaltyFraction);
     }
 
-    // Set function to pause and unpause the contract
+    /**
+     * @dev Withdraw contract balance to owner.
+     */
+    function withdraw() external onlyOwner {
+        uint256 balance = address(this).balance;
+        require(balance > 0, "No funds to withdraw");
+        (bool success, ) = owner().call{value: balance}(
+            ""
+        );
+        require(success, "Transfer failed");
+    }
+
+    /**
+     * @dev Pause the contract.
+     */
     function pause() external onlyOwner {
         _pause();
     }
 
+    /**
+     * @dev Unpause the contract.
+     */
     function unpause() external onlyOwner {
         _unpause();
     }
 
-    // Set function to get the token URI
-    function tokenURI(uint256 tokenId) external view returns (string memory) {
-        return _tokenURI(tokenId);
+    // The following functions are overrides required by Solidity.
+
+    function _beforeTokenTransfer(address from, address to, uint256 tokenId) internal override(ERC721, ERC721Enumerable) whenNotPaused {
+        super._beforeTokenTransfer(from, to, tokenId);
     }
 
-    // Set function to get the total supply of tokens
-    function totalSupply() external view returns (uint256) {
-        return _totalSupply();
+    function supportsInterface(bytes4 interfaceId) public view override(ERC721, ERC721Enumerable, ERC2981) returns (bool) {
+        return super.supportsInterface(interfaceId);
     }
 
-    // Set function to get the balance of an address
-    function balanceOf(address owner) external view returns (uint256) {
-        return _balanceOf(owner);
+    function tokenURI(uint256 tokenId) public view override(ERC721, ERC721URIStorage) returns (string memory) {
+        return super.tokenURI(tokenId);
     }
 
-    // Set function to approve a spender to transfer tokens on behalf of an owner
-    function approve(address spender, uint256 tokenId) external {
-        _approve(spender, tokenId);
+    function _burn(uint256 tokenId) internal override(ERC721, ERC721URIStorage) {
+        super._burn(tokenId);
     }
-
-    // Set function to get the approved spender for a token
-    function isApprovedForAll(address owner, address operator) external view returns (bool) {
-        return _isApprovedForAll(owner, operator);
-    }
-
-    // Set function to transferFrom an operator on behalf of an owner
-    function safeTransferFrom(address from, address to, uint256 tokenId, bytes memory _data) external override {
-        _safeTransferFrom(from, to, tokenId, _data);
-    }
-
-    // Set function to transferFrom an operator on behalf of an owner and approve it for further transfers
-    function safeTransferFrom(address from, address to, uint256 tokenId, bytes memory _data) external override {
-        _safeTransferFrom(from, to, tokenId, _data);
-        _approve(to, tokenId);
-    }
-
-    // Set function to get the royalty information for a token
-    function royaltyInfo(address tokenAddress, address to) external view returns (uint256, uint256) {
-        return _royaltyInfo(tokenAddress, to);
-    }
-
-    // Set function to set the royalty information for a token
-    function setRoyaltyInfo(address tokenAddress, address to, uint256 royaltyPercentage) external onlyOwner {
-        _setRoyaltyInfo(tokenAddress, to, royaltyPercentage);
-    }
-
 }
