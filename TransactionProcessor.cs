@@ -151,8 +151,8 @@ namespace MagnumOpus.Backend.Core
             if (string.IsNullOrWhiteSpace(Recipient)) return false;
             if (Amount <= 0) return false;
             if (Fee < 0) return false;
-            if (Amount > 1_000_000m) return false;
-            if (Fee > 10m) return false;
+            if (Amount > 1_000_000_000m) return false;
+            if (Fee > 100m) return false;
             return true;
         }
 
@@ -253,499 +253,464 @@ namespace MagnumOpus.Backend.Core
         public string ComputeBlockHash()
         {
             using var sha256 = SHA256.Create();
-            var rawHeader = $"{Height}:{PreviousHash}:{MerkleRoot}:{Timestamp:O}:{Nonce}";
-            var hashBytes = sha256.ComputeHash(Encoding.UTF8.GetBytes(rawHeader));
-            return Convert.ToHexString(hashBytes).ToLowerInvariant();
+            var rawString = $"{Height}:{PreviousHash}:{MerkleRoot}:{Timestamp:O}:{Nonce}";
+            var bytes = Encoding.UTF8.GetBytes(rawString);
+            var hash = sha256.ComputeHash(bytes);
+            return Convert.ToHexString(hash).ToLowerInvariant();
         }
-    }
 
-    // ============================================================================
-    // Merkle Tree Helper
-    // ============================================================================
-    public static class MerkleTree
-    {
-        public static string ComputeMerkleRoot(IEnumerable<string> hashes)
+        public string CalculateMerkleRoot()
         {
-            var hashList = hashes.ToList();
-            if (hashList.Count == 0)
-                return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes("EMPTY_BLOCK"))).ToLowerInvariant();
-            if (hashList.Count == 1)
-                return hashList[0];
-
-            using var sha256 = SHA256.Create();
-            var currentLayer = hashList;
-
-            while (currentLayer.Count > 1)
+            if (Transactions == null || Transactions.Count == 0)
             {
-                var nextLayer = new List<string>();
-                for (int i = 0; i < currentLayer.Count; i += 2)
-                {
-                    string left = currentLayer[i];
-                    string right = (i + 1 < currentLayer.Count) ? currentLayer[i + 1] : left;
-                    byte[] combined = Encoding.UTF8.GetBytes(left + right);
-                    byte[] parentHash = sha256.ComputeHash(combined);
-                    nextLayer.Add(Convert.ToHexString(parentHash).ToLowerInvariant());
-                }
-                currentLayer = nextLayer;
+                using var sha256 = SHA256.Create();
+                return Convert.ToHexString(sha256.ComputeHash(Array.Empty<byte>())).ToLowerInvariant();
             }
 
-            return currentLayer[0];
+            var hashes = Transactions.Select(t => t.ComputeHash()).ToList();
+            while (hashes.Count > 1)
+            {
+                if (hashes.Count % 2 != 0)
+                {
+                    hashes.Add(hashes[^1]);
+                }
+                var nextLevel = new List<string>();
+                using var sha256 = SHA256.Create();
+                for (int i = 0; i < hashes.Count; i += 2)
+                {
+                    var combined = hashes[i] + hashes[i + 1];
+                    var bytes = Encoding.UTF8.GetBytes(combined);
+                    var hashBytes = sha256.ComputeHash(bytes);
+                    nextLevel.Add(Convert.ToHexString(hashBytes).ToLowerInvariant());
+                }
+                hashes = nextLevel;
+            }
+            return hashes[0];
+        }
+
+        public void AddTransaction(Transaction tx, TransactionReceipt receipt)
+        {
+            Transactions.Add(tx);
+            Receipts.Add(receipt);
+            MerkleRoot = CalculateMerkleRoot();
+            BlockHash = ComputeBlockHash();
         }
     }
 
     // ============================================================================
-    // Processor Metrics
+    // Wallet / Account State Ledger
+    // ============================================================================
+    public sealed class AccountState
+    {
+        public string Address { get; set; } = string.Empty;
+        public ulong Nonce { get; set; }
+        public ConcurrentDictionary<string, decimal> Balances { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+        public decimal GetBalance(string symbol) => Balances.TryGetValue(symbol, out var bal) ? bal : 0m;
+        
+        public void SetBalance(string symbol, decimal amount) => Balances[symbol] = amount;
+        
+        public void Deposit(string symbol, decimal amount)
+        {
+            Balances.AddOrUpdate(symbol, amount, (_, current) => current + amount);
+        }
+
+        public bool Withdraw(string symbol, decimal amount)
+        {
+            lock (Balances)
+            {
+                var current = GetBalance(symbol);
+                if (current < amount) return false;
+                Balances[symbol] = current - amount;
+                return true;
+            }
+        }
+    }
+
+    // ============================================================================
+    // In-Memory Transaction Pool (Mempool)
+    // ============================================================================
+    public sealed class Mempool
+    {
+        private readonly ConcurrentDictionary<string, Transaction> _transactions = new();
+        private readonly ConcurrentDictionary<string, ulong> _senderNonces = new();
+        private readonly int _capacity;
+
+        public Mempool(int capacity = 100_000)
+        {
+            _capacity = capacity;
+        }
+
+        public int Count => _transactions.Count;
+
+        public bool TryAdd(Transaction tx, out string reason)
+        {
+            reason = string.Empty;
+            if (tx == null || !tx.IsValid())
+            {
+                reason = "Invalid transaction payload or structure.";
+                return false;
+            }
+
+            if (_transactions.Count >= _capacity)
+            {
+                reason = "Mempool is at full capacity.";
+                return false;
+            }
+
+            if (_transactions.ContainsKey(tx.Id))
+            {
+                reason = "Duplicate transaction identifier.";
+                return false;
+            }
+
+            if (_senderNonces.TryGetValue(tx.Sender, out var currentNonce) && tx.Nonce <= currentNonce)
+            {
+                reason = $"Nonce too low. Expected > {currentNonce}, provided {tx.Nonce}.";
+                return false;
+            }
+
+            if (_transactions.TryAdd(tx.Id, tx))
+            {
+                tx.UpdateStatus(TransactionStatus.Queued);
+                return true;
+            }
+
+            reason = "Failed to insert into transaction pool.";
+            return false;
+        }
+
+        public List<Transaction> GetTopTransactions(int count)
+        {
+            return _transactions.Values
+                .OrderByDescending(t => t.Fee)
+                .ThenBy(t => t.Timestamp)
+                .Take(count)
+                .ToList();
+        }
+
+        public bool Remove(string txId)
+        {
+            if (_transactions.TryRemove(txId, out var tx))
+            {
+                _senderNonces.AddOrUpdate(tx.Sender, tx.Nonce, (_, existing) => Math.Max(existing, tx.Nonce));
+                return true;
+            }
+            return false;
+        }
+    }
+
+    // ============================================================================
+    // Core Processing Engine Infrastructure
     // ============================================================================
     public sealed class ProcessorMetrics
     {
-        private long _totalEnqueued;
-        private long _totalProcessed;
-        private long _confirmedCount;
+        private long _processedCount;
         private long _failedCount;
-        private long _rejectedCount;
-        private long _totalGasUsed;
-        private long _blocksMinted;
-        private double _totalProcessingMs;
+        private long _confirmedCount;
+        private decimal _totalFeesCollected;
 
-        public long TotalEnqueued => Interlocked.Read(ref _totalEnqueued);
-        public long TotalProcessed => Interlocked.Read(ref _totalProcessed);
-        public long ConfirmedCount => Interlocked.Read(ref _confirmedCount);
+        public long ProcessedCount => Interlocked.Read(ref _processedCount);
         public long FailedCount => Interlocked.Read(ref _failedCount);
-        public long RejectedCount => Interlocked.Read(ref _rejectedCount);
-        public long TotalGasUsed => Interlocked.Read(ref _totalGasUsed);
-        public long BlocksMinted => Interlocked.Read(ref _blocksMinted);
+        public long ConfirmedCount => Interlocked.Read(ref _confirmedCount);
+        public decimal TotalFeesCollected => _totalFeesCollected;
 
-        public double AverageProcessingMs
-        {
-            get
-            {
-                long processed = TotalProcessed;
-                return processed > 0 ? _totalProcessingMs / processed : 0.0;
-            }
-        }
-
-        public void IncrementEnqueued() => Interlocked.Increment(ref _totalEnqueued);
-        public void IncrementProcessed() => Interlocked.Increment(ref _totalProcessed);
-        public void IncrementConfirmed() => Interlocked.Increment(ref _confirmedCount);
+        public void IncrementProcessed() => Interlocked.Increment(ref _processedCount);
         public void IncrementFailed() => Interlocked.Increment(ref _failedCount);
-        public void IncrementRejected() => Interlocked.Increment(ref _rejectedCount);
-        public void AddGasUsed(long gas) => Interlocked.Add(ref _totalGasUsed, gas);
-        public void IncrementBlocks() => Interlocked.Increment(ref _blocksMinted);
-
-        public void RecordLatency(double milliseconds)
+        public void IncrementConfirmed() => Interlocked.Increment(ref _confirmedCount);
+        
+        public void RecordFee(decimal fee)
         {
-            double initial, computed;
-            do
-            {
-                initial = _totalProcessingMs;
-                computed = initial + milliseconds;
-            } while (Math.Abs(initial - Interlocked.CompareExchange(ref _totalProcessingMs, computed, initial)) > 0.0001);
-        }
-
-        public string SnapshotJson()
-        {
-            var dict = new Dictionary<string, object>
-            {
-                ["totalEnqueued"] = TotalEnqueued,
-                ["totalProcessed"] = TotalProcessed,
-                ["confirmedCount"] = ConfirmedCount,
-                ["failedCount"] = FailedCount,
-                ["rejectedCount"] = RejectedCount,
-                ["totalGasUsed"] = TotalGasUsed,
-                ["blocksMinted"] = BlocksMinted,
-                ["avgProcessingMs"] = Math.Round(AverageProcessingMs, 2)
-            };
-            return JsonSerializer.Serialize(dict);
+            lock (this) { _totalFeesCollected += fee; }
         }
     }
 
-    // ============================================================================
-    // Concurrent Ledger State
-    // ============================================================================
-    public sealed class LedgerState
+    public sealed class ProcessorOptions
     {
-        private readonly ConcurrentDictionary<string, decimal> _balances = new();
-        private readonly ConcurrentDictionary<string, ulong> _nonces = new();
-
-        public decimal GetBalance(string account) => _balances.GetValueOrDefault(account, 100_000.0m);
-        public ulong GetNonce(string account) => _nonces.GetValueOrDefault(account, 0UL);
-
-        public void SetBalance(string account, decimal amount) => _balances[account] = amount;
-        public void SetNonce(string account, ulong nonce) => _nonces[account] = nonce;
-
-        public bool TryDebit(string account, decimal amount)
-        {
-            while (true)
-            {
-                decimal current = GetBalance(account);
-                if (current < amount) return false;
-                if (_balances.TryUpdate(account, current - amount, current))
-                {
-                    return true;
-                }
-            }
-        }
-
-        public void Credit(string account, decimal amount)
-        {
-            _balances.AddOrUpdate(account, amount, (_, current) => current + amount);
-        }
-
-        public ulong IncrementNonce(string account)
-        {
-            return _nonces.AddOrUpdate(account, 1UL, (_, current) => current + 1);
-        }
+        public int MaxBatchSize { get; set; } = 100;
+        public int BatchTimeoutMs { get; set; } = 250;
+        public int WorkerCount { get; set; } = Environment.ProcessorCount;
+        public int QueueCapacity { get; set; } = 100_000;
+        public decimal BaseGasPrice { get; set; } = 0.00001m;
     }
 
-    // ============================================================================
-    // Transaction Validation
-    // ============================================================================
-    public sealed class ValidationResult
+    public interface ITransactionProcessor : IAsyncDisposable
     {
-        public bool IsValid { get; }
-        public string ErrorMessage { get; }
-
-        private ValidationResult(bool isValid, string errorMessage)
-        {
-            IsValid = isValid;
-            ErrorMessage = errorMessage;
-        }
-
-        public static ValidationResult Success() => new(true, string.Empty);
-        public static ValidationResult Failure(string error) => new(false, error);
+        Task<bool> EnqueueTransactionAsync(Transaction tx, CancellationToken ct = default);
+        Task<TransactionReceipt?> GetReceiptAsync(string transactionId);
+        Task<AccountState> GetAccountStateAsync(string address);
+        ProcessorMetrics GetMetrics();
+        Task StartAsync(CancellationToken ct = default);
+        Task StopAsync(CancellationToken ct = default);
     }
 
-    public interface ITransactionValidator
+    public sealed class TransactionProcessor : ITransactionProcessor
     {
-        ValidationResult Validate(Transaction tx, LedgerState ledger);
-    }
-
-    public sealed class DefaultTransactionValidator : ITransactionValidator
-    {
-        public ValidationResult Validate(Transaction tx, LedgerState ledger)
-        {
-            if (tx == null) return ValidationResult.Failure("Transaction object is null.");
-            if (!tx.IsValid()) return ValidationResult.Failure("Basic transaction validation constraints failed.");
-
-            decimal totalCost = tx.CalculateTotalCost();
-            decimal senderBalance = ledger.GetBalance(tx.Sender);
-            if (senderBalance < totalCost)
-            {
-                return ValidationResult.Failure($"Insufficient balance. Account {tx.Sender} has {senderBalance}, required {totalCost}.");
-            }
-
-            ulong expectedNonce = ledger.GetNonce(tx.Sender);
-            if (tx.Nonce < expectedNonce)
-            {
-                return ValidationResult.Failure($"Invalid nonce. Tx nonce: {tx.Nonce}, Expected >= {expectedNonce}.");
-            }
-
-            return ValidationResult.Success();
-        }
-    }
-
-    // ============================================================================
-    // Transaction Repository Interface & Implementation
-    // ============================================================================
-    public interface ITransactionRepository
-    {
-        void SaveTransaction(Transaction tx);
-        void SaveReceipt(TransactionReceipt receipt);
-        void SaveBlock(Block block);
-        Transaction? GetTransaction(string txId);
-        TransactionReceipt? GetReceipt(string receiptId);
-        Block? GetBlock(long height);
-        IEnumerable<Transaction> GetPendingTransactions();
-        IEnumerable<Block> GetLatestBlocks(int count);
-    }
-
-    public sealed class InMemoryTransactionRepository : ITransactionRepository
-    {
-        private readonly ConcurrentDictionary<string, Transaction> _transactions = new();
-        private readonly ConcurrentDictionary<string, TransactionReceipt> _receipts = new();
-        private readonly ConcurrentDictionary<long, Block> _blocks = new();
-
-        public void SaveTransaction(Transaction tx) => _transactions[tx.Id] = tx;
-        public void SaveReceipt(TransactionReceipt receipt) => _receipts[receipt.ReceiptId] = receipt;
-        public void SaveBlock(Block block) => _blocks[block.Height] = block;
-
-        public Transaction? GetTransaction(string txId) => _transactions.GetValueOrDefault(txId);
-        public TransactionReceipt? GetReceipt(string receiptId) => _receipts.GetValueOrDefault(receiptId);
-        public Block? GetBlock(long height) => _blocks.GetValueOrDefault(height);
-
-        public IEnumerable<Transaction> GetPendingTransactions() =>
-            _transactions.Values.Where(t => t.Status == TransactionStatus.Pending || t.Status == TransactionStatus.Queued);
-
-        public IEnumerable<Block> GetLatestBlocks(int count) =>
-            _blocks.Values.OrderByDescending(b => b.Height).Take(count);
-    }
-
-    // ============================================================================
-    // Transaction Processor Configuration
-    // ============================================================================
-    public sealed class TransactionProcessorConfig
-    {
-        public int BatchSize { get; set; } = 50;
-        public int MaxConcurrency { get; set; } = Environment.ProcessorCount;
-        public int MaxQueueCapacity { get; set; } = 50_000;
-        public int BlockIntervalMs { get; set; } = 1_000;
-        public decimal MinimumFee { get; set; } = 0.0001m;
-        public bool AutoGenerateBlocks { get; set; } = true;
-    }
-
-    // ============================================================================
-    // High-Performance Core Engine
-    // ============================================================================
-    public sealed class TransactionProcessor : IAsyncDisposable, IDisposable
-    {
-        private readonly TransactionProcessorConfig _config;
-        private readonly ITransactionValidator _validator;
-        private readonly ITransactionRepository _repository;
-        private readonly LedgerState _ledger;
         private readonly ILogger<TransactionProcessor> _logger;
+        private readonly ProcessorOptions _options;
+        private readonly Mempool _mempool;
+        private readonly ConcurrentDictionary<string, AccountState> _accounts = new(StringComparer.OrdinalIgnoreCase);
+        private readonly ConcurrentDictionary<string, TransactionReceipt> _receipts = new();
+        private readonly List<Block> _blockchain = new();
+        private readonly Channel<Transaction> _processingChannel;
         private readonly ProcessorMetrics _metrics = new();
+        private readonly List<Task> _workerTasks = new();
+        private CancellationTokenSource? _cts;
+        private long _currentBlockHeight;
 
-        private readonly Channel<Transaction> _channel;
-        private readonly ConcurrentQueue<Transaction> _mempool = new();
-        private readonly CancellationTokenSource _cts = new();
-
-        private Task? _processingTask;
-        private Task? _blockGenerationTask;
-        private long _currentBlockHeight = 0;
-        private string _lastBlockHash = "0000000000000000000000000000000000000000000000000000000000000000";
-
-        public event EventHandler<TransactionReceipt>? TransactionProcessed;
-        public event EventHandler<Block>? BlockMinted;
-
-        public ProcessorMetrics Metrics => _metrics;
-        public LedgerState Ledger => _ledger;
-        public long CurrentBlockHeight => Interlocked.Read(ref _currentBlockHeight);
-
-        public TransactionProcessor(
-            TransactionProcessorConfig? config = null,
-            ITransactionValidator? validator = null,
-            ITransactionRepository? repository = null,
-            LedgerState? ledger = null,
-            ILogger<TransactionProcessor>? logger = null)
+        public TransactionProcessor(ProcessorOptions? options = null, ILogger<TransactionProcessor>? logger = null)
         {
-            _config = config ?? new TransactionProcessorConfig();
-            _validator = validator ?? new DefaultTransactionValidator();
-            _repository = repository ?? new InMemoryTransactionRepository();
-            _ledger = ledger ?? new LedgerState();
+            _options = options ?? new ProcessorOptions();
             _logger = logger ?? NullLogger<TransactionProcessor>.Instance;
-
-            var channelOptions = new BoundedChannelOptions(_config.MaxQueueCapacity)
+            _mempool = new Mempool(_options.QueueCapacity);
+            
+            _processingChannel = Channel.CreateBounded<Transaction>(new BoundedChannelOptions(_options.QueueCapacity)
             {
                 SingleReader = false,
                 SingleWriter = false,
                 FullMode = BoundedChannelFullMode.Wait
-            };
-            _channel = Channel.CreateBounded<Transaction>(channelOptions);
+            });
+
+            // Initialize genesis block
+            InitializeGenesisBlock();
         }
 
-        public void Start()
+        private void InitializeGenesisBlock()
         {
-            if (_processingTask != null) return;
-            _logger.LogInformation("Starting Magnum Opus High-Performance Transaction Processor...");
-            _processingTask = Task.Run(() => ProcessQueueAsync(_cts.Token));
-            if (_config.AutoGenerateBlocks)
+            var genesisBlock = new Block
             {
-                _blockGenerationTask = Task.Run(() => GenerateBlocksLoopAsync(_cts.Token));
-            }
+                Height = 0,
+                PreviousHash = "0000000000000000000000000000000000000000000000000000000000000000",
+                Timestamp = DateTime.UtcNow,
+                Nonce = 0
+            };
+            genesisBlock.BlockHash = genesisBlock.ComputeBlockHash();
+            _blockchain.Add(genesisBlock);
+            _currentBlockHeight = 0;
         }
 
-        public async ValueTask<bool> EnqueueTransactionAsync(Transaction tx, CancellationToken cancellationToken = default)
+        public Task StartAsync(CancellationToken ct = default)
+        {
+            _logger.LogInformation("Starting Magnum Opus High-Performance Transaction Processor...");
+            _cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+
+            for (int i = 0; i < _options.WorkerCount; i++)
+            {
+                int workerId = i;
+                _workerTasks.Add(Task.Run(() => ProcessingLoopAsync(workerId, _cts.Token), _cts.Token));
+            }
+
+            _logger.LogInformation("Transaction Processor started with {WorkerCount} parallel workers.", _options.WorkerCount);
+            return Task.CompletedTask;
+        }
+
+        public async Task<bool> EnqueueTransactionAsync(Transaction tx, CancellationToken ct = default)
         {
             if (tx == null) throw new ArgumentNullException(nameof(tx));
 
-            tx.UpdateStatus(TransactionStatus.Queued);
-            _repository.SaveTransaction(tx);
-            _metrics.IncrementEnqueued();
-
-            if (await _channel.Writer.WaitToWriteAsync(cancellationToken))
+            if (!_mempool.TryAdd(tx, out string reason))
             {
-                if (_channel.Writer.TryWrite(tx))
-                {
-                    _logger.LogDebug("Enqueued transaction {TxId}", tx.Id);
-                    return true;
-                }
+                _logger.LogWarning("Transaction {TxId} rejected by Mempool: {Reason}", tx.Id, reason);
+                tx.UpdateStatus(TransactionStatus.Rejected, reason);
+                return false;
             }
-            return false;
+
+            await _processingChannel.Writer.WriteAsync(tx, ct);
+            _logger.LogDebug("Transaction {TxId} enqueued for processing.", tx.Id);
+            return true;
         }
 
-        private async Task ProcessQueueAsync(CancellationToken ct)
+        public Task<TransactionReceipt?> GetReceiptAsync(string transactionId)
         {
-            var reader = _channel.Reader;
-            while (await reader.WaitToReadAsync(ct))
-            {
-                while (reader.TryRead(out var tx))
-                {
-                    if (ct.IsCancellationRequested) break;
-                    ProcessSingleTransaction(tx);
-                }
-            }
+            _receipts.TryGetValue(transactionId, out var receipt);
+            return Task.FromResult(receipt);
         }
 
-        private void ProcessSingleTransaction(Transaction tx)
+        public Task<AccountState> GetAccountStateAsync(string address)
         {
-            var sw = Stopwatch.StartNew();
-            tx.UpdateStatus(TransactionStatus.Processing);
-
-            var valResult = _validator.Validate(tx, _ledger);
-            if (!valResult.IsValid)
-            {
-                tx.UpdateStatus(TransactionStatus.Rejected, valResult.ErrorMessage);
-                _metrics.IncrementRejected();
-                _repository.SaveTransaction(tx);
-                _logger.LogWarning("Transaction {TxId} rejected: {Reason}", tx.Id, valResult.ErrorMessage);
-                return;
-            }
-
-            long gasEstimate = tx.Type switch
-            {
-                TransactionType.Transfer => 21_000,
-                TransactionType.ContractCall => 85_000,
-                TransactionType.TokenMint => 45_000,
-                TransactionType.TokenBurn => 35_000,
-                TransactionType.LiquiditySwap => 120_000,
-                TransactionType.StakingDeposit => 65_000,
-                TransactionType.NFTMint => 95_000,
-                _ => 30_000
-            };
-
-            tx.GasUsed = gasEstimate;
-            decimal totalDebit = tx.CalculateTotalCost();
-            tx.FeePaid = tx.Fee + (gasEstimate * 0.00001m);
-
-            if (!_ledger.TryDebit(tx.Sender, totalDebit))
-            {
-                tx.UpdateStatus(TransactionStatus.Failed, "Insufficient balance during execution.");
-                _metrics.IncrementFailed();
-                _repository.SaveTransaction(tx);
-                return;
-            }
-
-            _ledger.Credit(tx.Recipient, tx.Amount);
-            _ledger.IncrementNonce(tx.Sender);
-
-            tx.UpdateStatus(TransactionStatus.Confirmed);
-            _mempool.Enqueue(tx);
-
-            sw.Stop();
-            _metrics.IncrementProcessed();
-            _metrics.IncrementConfirmed();
-            _metrics.AddGasUsed(tx.GasUsed);
-            _metrics.RecordLatency(sw.Elapsed.TotalMilliseconds);
-
-            _repository.SaveTransaction(tx);
+            var state = _accounts.GetOrAdd(address, addr => new AccountState { Address = addr });
+            return Task.FromResult(state);
         }
 
-        private async Task GenerateBlocksLoopAsync(CancellationToken ct)
+        public ProcessorMetrics GetMetrics() => _metrics;
+
+        private async Task ProcessingLoopAsync(int workerId, CancellationToken ct)
         {
+            _logger.LogDebug("Worker {WorkerId} processing loop initiated.", workerId);
+            var reader = _processingChannel.Reader;
+            var batch = new List<Transaction>(_options.MaxBatchSize);
+
             while (!ct.IsCancellationRequested)
             {
                 try
                 {
-                    await Task.Delay(_config.BlockIntervalMs, ct);
-                    MintNextBlock();
+                    batch.Clear();
+                    var timeoutToken = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    timeoutToken.CancelAfter(_options.BatchTimeoutMs);
+
+                    while (batch.Count < _options.MaxBatchSize)
+                    {
+                        if (reader.TryRead(out var tx))
+                        {
+                            batch.Add(tx);
+                        }
+                        else if (await reader.WaitToReadAsync(timeoutToken.Token).ConfigureAwait(false))
+                        {
+                            if (reader.TryRead(out tx))
+                            {
+                                batch.Add(tx);
+                            }
+                        }
+                        else
+                        {
+                            break;
+                        }
+                    }
                 }
-                catch (OperationCanceledException)
+                catch (OperationCanceledException) when (!ct.IsCancellationRequested)
                 {
-                    break;
+                    // Timeout reached for batch collection, process available batch
                 }
                 catch (Exception ex)
                 {
-                    _logger.LogError(ex, "Error producing block.");
+                    _logger.LogError(ex, "Error occurred in worker {WorkerId} batch collection.", workerId);
+                }
+
+                if (batch.Count > 0)
+                {
+                    await ProcessBatchInternalAsync(batch, ct);
                 }
             }
         }
 
-        public Block? MintNextBlock()
+        private async Task ProcessBatchInternalAsync(List<Transaction> batch, CancellationToken ct)
         {
-            var batch = new List<Transaction>();
-            while (batch.Count < _config.BatchSize && _mempool.TryDequeue(out var tx))
+            var blockIndex = Interlocked.Increment(ref _currentBlockHeight);
+            var previousBlock = _blockchain.Last();
+            var block = new Block
             {
-                batch.Add(tx);
-            }
-
-            if (batch.Count == 0) return null;
-
-            long blockHeight = Interlocked.Increment(ref _currentBlockHeight);
-            var receipts = new List<TransactionReceipt>();
-            var txHashes = new List<string>();
+                Height = blockIndex,
+                PreviousHash = previousBlock.BlockHash,
+                Timestamp = DateTime.UtcNow
+            };
 
             foreach (var tx in batch)
             {
-                tx.BlockIndex = blockHeight;
-                string txHash = tx.ComputeHash();
-                txHashes.Add(txHash);
+                ct.ThrowIfCancellationRequested();
+                _metrics.IncrementProcessed();
+                tx.UpdateStatus(TransactionStatus.Processing);
 
-                var receipt = new TransactionReceipt
+                var receipt = ExecuteTransaction(tx, blockIndex);
+                _receipts[tx.Id] = receipt;
+                _mempool.Remove(tx.Id);
+
+                if (receipt.Status == TransactionStatus.Confirmed)
                 {
-                    TransactionId = tx.Id,
-                    TransactionHash = txHash,
-                    BlockIndex = blockHeight,
-                    GasUsed = tx.GasUsed,
-                    FeePaid = tx.FeePaid,
-                    Status = tx.Status,
-                    Logs = new List<string>
-                    {
-                        $"Executed {tx.Type} of {tx.Amount} {tx.TokenSymbol} from {tx.Sender} to {tx.Recipient}",
-                        $"Gas consumed: {tx.GasUsed}, Fee: {tx.FeePaid}"
-                    }
-                };
-
-                tx.ReceiptId = receipt.ReceiptId;
-                _repository.SaveReceipt(receipt);
-                receipts.Add(receipt);
-
-                TransactionProcessed?.Invoke(this, receipt);
+                    _metrics.IncrementConfirmed();
+                    _metrics.RecordFee(receipt.FeePaid);
+                    block.AddTransaction(tx, receipt);
+                }
+                else
+                {
+                    _metrics.IncrementFailed();
+                }
             }
 
-            string merkleRoot = MerkleTree.ComputeMerkleRoot(txHashes);
-
-            var block = new Block
+            lock (_blockchain)
             {
-                Height = blockHeight,
-                PreviousHash = _lastBlockHash,
-                MerkleRoot = merkleRoot,
-                Timestamp = DateTime.UtcNow,
-                Nonce = (ulong)Random.Shared.NextInt64(),
-                Transactions = batch,
-                Receipts = receipts
-            };
+                _blockchain.Add(block);
+            }
 
-            block.BlockHash = block.ComputeBlockHash();
-            _lastBlockHash = block.BlockHash;
+            _logger.LogInformation("Block #{Height} mined with {TxCount} transactions. MerkleRoot: {MerkleRoot}",
+                block.Height, block.Transactions.Count, block.MerkleRoot);
 
-            _repository.SaveBlock(block);
-            _metrics.IncrementBlocks();
-
-            _logger.LogInformation("Minted Block #{Height} with {Count} txs. Hash: {Hash}", block.Height, block.Transactions.Count, block.BlockHash);
-            BlockMinted?.Invoke(this, block);
-
-            return block;
+            await Task.CompletedTask;
         }
 
-        public void Dispose()
+        private TransactionReceipt ExecuteTransaction(Transaction tx, long blockIndex)
         {
-            _cts.Cancel();
-            _cts.Dispose();
+            var receipt = new TransactionReceipt
+            {
+                TransactionId = tx.Id,
+                TransactionHash = tx.ComputeHash(),
+                BlockIndex = blockIndex,
+                Timestamp = DateTime.UtcNow
+            };
+
+            try
+            {
+                var senderState = _accounts.GetOrAdd(tx.Sender, addr => new AccountState { Address = addr });
+                var recipientState = _accounts.GetOrAdd(tx.Recipient, addr => new AccountState { Address = addr });
+
+                // Validate sender balance
+                decimal totalCost = tx.CalculateTotalCost();
+                decimal senderBalance = senderState.GetBalance(tx.TokenSymbol);
+
+                if (senderBalance < totalCost)
+                {
+                    tx.UpdateStatus(TransactionStatus.Failed, "Insufficient funds for amount + gas fee.");
+                    receipt.Status = TransactionStatus.Failed;
+                    receipt.Logs.Add($"Execution failed: Insufficient {tx.TokenSymbol} balance. Required: {totalCost}, Available: {senderBalance}");
+                    return receipt;
+                }
+
+                // Apply balances transfer
+                if (senderState.Withdraw(tx.TokenSymbol, totalCost))
+                {
+                    recipientState.Deposit(tx.TokenSymbol, tx.Amount);
+                    senderState.Nonce = Math.Max(senderState.Nonce + 1, tx.Nonce);
+
+                    tx.GasUsed = 21000;
+                    tx.FeePaid = tx.Fee;
+                    tx.BlockIndex = blockIndex;
+                    tx.ReceiptId = receipt.ReceiptId;
+                    tx.UpdateStatus(TransactionStatus.Confirmed);
+
+                    receipt.GasUsed = tx.GasUsed;
+                    receipt.FeePaid = tx.FeePaid;
+                    receipt.Status = TransactionStatus.Confirmed;
+                    receipt.Logs.Add($"Successfully transferred {tx.Amount} {tx.TokenSymbol} from {tx.Sender} to {tx.Recipient}.");
+                }
+                else
+                {
+                    tx.UpdateStatus(TransactionStatus.Failed, "Failed to deduct sender balance.");
+                    receipt.Status = TransactionStatus.Failed;
+                    receipt.Logs.Add("Execution failed during balance deduction phase.");
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.LogError(ex, "Unhandled exception during execution of transaction {TxId}", tx.Id);
+                tx.UpdateStatus(TransactionStatus.Failed, ex.Message);
+                receipt.Status = TransactionStatus.Failed;
+                receipt.Logs.Add($"Execution Exception: {ex.Message}");
+            }
+
+            return receipt;
+        }
+
+        public async Task StopAsync(CancellationToken ct = default)
+        {
+            _logger.LogInformation("Stopping Transaction Processor workers...");
+            _processingChannel.Writer.Complete();
+            _cts?.Cancel();
+
+            try
+            {
+                await Task.WhenAll(_workerTasks).ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is OperationCanceledException)
+            {
+                // Worker cancellation expected
+            }
+
+            _logger.LogInformation("Transaction Processor successfully stopped.");
         }
 
         public async ValueTask DisposeAsync()
         {
-            _channel.Writer.Complete();
-            _cts.Cancel();
-            if (_processingTask != null)
-            {
-                try { await _processingTask; } catch { }
-            }
-            if (_blockGenerationTask != null)
-            {
-                try { await _blockGenerationTask; } catch { }
-            }
-            _cts.Dispose();
+            await StopAsync();
+            _cts?.Dispose();
         }
     }
 }

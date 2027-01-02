@@ -269,8 +269,7 @@ defmodule GossipNode.Protocol do
     version = Map.get(view, :version) || Map.get(view, "version")
 
     cond do
-      is_nil(peers) or not is_list(peers) -> {:error, :invalid_peers_list}
-      not Enum.all?(peers, &valid_peer_id?/1) -> {:error, :invalid_peers_list}
+      is_nil(peers) or not is_list(peers) or not Enum.all?(peers, &valid_peer_id?/1) -> {:error, :invalid_peers_list}
       is_nil(timestamp) or not is_integer(timestamp) or timestamp < 0 -> {:error, :invalid_timestamp}
       not is_nil(version) and (not is_binary(version) or byte_size(version) == 0) -> {:error, :invalid_version}
       true -> :ok
@@ -278,14 +277,14 @@ defmodule GossipNode.Protocol do
   end
 
   @doc """
-  Checks if a field exists and is valid according to the provided validator function.
+  Checks if a field exists and passes validation.
   
   ## Examples
   
-  iex> GossipNode.Protocol.check_field(%{field: "value"}, :field, &is_binary/1)
+  iex> GossipNode.Protocol.check_field(%{a: 1}, :a, &is_integer/1)
   :ok
   
-  iex> GossipNode.Protocol.check_field(%{field: "value"}, :field, &is_integer/1)
+  iex> GossipNode.Protocol.check_field(%{a: "1"}, :a, &is_integer/1)
   {:error, :invalid_field}
   """
   @spec check_field(term(), atom(), (term() -> boolean())) :: :ok | {:error, atom()}
@@ -299,29 +298,29 @@ defmodule GossipNode.Protocol do
   end
 
   @doc """
-  Validates optional fields in a map according to the provided validators.
+  Validates optional fields in a map.
   
   ## Examples
   
-  iex> GossipNode.Protocol.validate_optional_fields(%{field1: "value1", field2: "value2"}, [:field1, :field2], [&is_binary/1, &is_binary/1])
+  iex> GossipNode.Protocol.validate_optional_fields(%{a: 1, b: "2"}, [:a, :b], [&is_integer/1, &is_binary/1])
   :ok
   
-  iex> GossipNode.Protocol.validate_optional_fields(%{field1: "value1", field2: 123}, [:field1, :field2], [&is_binary/1, &is_binary/1])
-  {:error, :invalid_field2}
+  iex> GossipNode.Protocol.validate_optional_fields(%{a: "1", b: "2"}, [:a, :b], [&is_integer/1, &is_binary/1])
+  {:error, :invalid_field}
   """
   @spec validate_optional_fields(term(), list(atom()), list((term() -> boolean()))) :: :ok | {:error, atom()}
   def validate_optional_fields(map, fields, validators) do
     Enum.zip(fields, validators)
-    |> Enum.reduce_while(:ok, fn {field, validator}, acc ->
-      if acc == :ok do
+    |> Enum.reduce_while(true, fn {field, validator}, acc ->
+      if acc do
         value = Map.get(map, field) || Map.get(map, String.to_atom(field))
-        if not is_nil(value) and not validator.(value) do
-          {:error, :invalid_field, :halt}
+        if is_nil(value) or validator.(value) do
+          {true, true}
         else
-          {:ok, :continue}
+          {false, false}
         end
       else
-        {:error, :invalid_field, :halt}
+        {:halt, {:error, :invalid_field}}
       end
     end)
   end
@@ -345,31 +344,13 @@ end
 
 defmodule GossipNode.Mempool do
   @moduledoc """
-  In-memory transaction pool for the GossipNode system.
-  Provides thread-safe operations for adding, removing, and querying transactions.
-  
-  ## Features
-  - Thread-safe operations using ETS tables
-  - Transaction validation and deduplication
-  - Transaction expiration based on TTL
-  - Transaction lookup by hash
-  - Transaction iteration and filtering
-  
-  ## Usage
-  
-  iex> {:ok, mempool} = GossipNode.Mempool.start_link()
-  iex> GossipNode.Mempool.add_tx(mempool, %{hash: <<1, 2, 3>>, tx: %{from: <<4, 5, 6>>, to: <<7, 8, 9>>, amount: 100, nonce: 1}, ttl: 10, fanout: 3})
-  iex> GossipNode.Mempool.get_tx(mempool, <<1, 2, 3>>)
-  iex> GossipNode.Mempool.remove_tx(mempool, <<1, 2, 3>>)
-  iex> GossipNode.Mempool.iterate(mempool, fn tx -> IO.inspect(tx) end)
+  GenServer-based mempool for storing and managing transactions.
+  Provides functionality for adding, removing, and querying transactions.
   """
 
   use GenServer
 
   @type tx_hash :: binary()
-  @type timestamp :: non_neg_integer()
-  @type ttl :: pos_integer()
-  @type fanout :: pos_integer()
   @type tx_payload :: %{
     required(:from) => binary(),
     required(:to) => binary(),
@@ -380,42 +361,46 @@ defmodule GossipNode.Mempool do
     optional(:gas_limit) => non_neg_integer(),
     optional(:gas_price) => non_neg_integer()
   }
-  @type mempool_tx :: %{
+
+  @type tx_entry :: %{
     required(:hash) => tx_hash(),
     required(:tx) => tx_payload(),
-    required(:ttl) => ttl(),
-    required(:fanout) => fanout(),
-    required(:timestamp) => timestamp(),
-    optional(:sender) => pid() | binary(),
-    optional(:chain_id) => binary()
+    required(:timestamp) => non_neg_integer(),
+    optional(:ttl) => pos_integer(),
+    optional(:fanout) => pos_integer()
+  }
+
+  @type mempool_state :: %{
+    required(:transactions) => map(tx_hash(), tx_entry()),
+    required(:size) => non_neg_integer(),
+    required(:capacity) => pos_integer()
   }
 
   @doc """
-  Starts the Mempool GenServer.
+  Starts the mempool GenServer.
   
   ## Examples
   
-  iex> {:ok, mempool} = GossipNode.Mempool.start_link()
+  iex> {:ok, pid} = GossipNode.Mempool.start_link(capacity: 1000)
   {:ok, #PID<0.123.0>}
   """
-  @spec start_link() :: {:ok, pid()} | {:error, term()}
-  def start_link() do
-    GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+  @spec start_link(keyword()) :: {:ok, pid()} | {:error, term()}
+  def start_link(opts) do
+    GenServer.start_link(__MODULE__, :ok, opts)
   end
 
   @doc """
-  Initializes the Mempool GenServer.
+  Initializes the mempool state.
   
   ## Examples
   
   iex> GossipNode.Mempool.init(:ok)
-  {:ok, %{txs: #Reference<0.123456789.123456789>, digests: #Reference<0.123456789.123456790>}}
+  %{transactions: %{}, size: 0, capacity: 1000}
   """
-  @spec init(:ok) :: {:ok, term()} | {:error, term()}
+  @spec init(:ok) :: mempool_state()
   def init(:ok) do
-    txs = :ets.new(:gossip_node_mempool_txs, [:set, :named_table, {:read_concurrency, true}, {:write_concurrency, true}])
-    digests = :ets.new(:gossip_node_mempool_digests, [:set, :named_table, {:read_concurrency, true}, {:write_concurrency, true}])
-    {:ok, %{txs: txs, digests: digests}}
+    capacity = Keyword.get(opts, :capacity, 1000)
+    %{transactions: %{}, size: 0, capacity: capacity}
   end
 
   @doc """
@@ -423,62 +408,12 @@ defmodule GossipNode.Mempool do
   
   ## Examples
   
-  iex> GossipNode.Mempool.add_tx(mempool, %{hash: <<1, 2, 3>>, tx: %{from: <<4, 5, 6>>, to: <<7, 8, 9>>, amount: 100, nonce: 1}, ttl: 10, fanout: 3})
+  iex> GossipNode.Mempool.add_tx(pid, <<1, 2, 3>>, %{from: <<4, 5, 6>>, to: <<7, 8, 9>>, amount: 100, nonce: 1}, ttl: 10, fanout: 3)
   :ok
   """
-  @spec add_tx(pid(), mempool_tx()) :: :ok | {:error, term()}
-  def add_tx(pid, tx) do
-    GenServer.call(pid, {:add_tx, tx})
-  end
-
-  @doc """
-  Handles the add_tx request.
-  
-  ## Examples
-  
-  iex> GossipNode.Mempool.handle_call({:add_tx, %{hash: <<1, 2, 3>>, tx: %{from: <<4, 5, 6>>, to: <<7, 8, 9>>, amount: 100, nonce: 1}, ttl: 10, fanout: 3}}, _from, %{txs: txs, digests: digests})
-  {:reply, :ok, %{txs: txs, digests: digests}}
-  """
-  @spec handle_call({:add_tx, mempool_tx()}, term(), term()) :: {:reply, :ok, term()} | {:error, term()}
-  def handle_call({:add_tx, tx}, _from, state) do
-    tx_hash = tx[:hash]
-    tx_ttl = tx[:ttl]
-    tx_timestamp = System.system_time(:second)
-    tx_expiry = tx_timestamp + tx_ttl
-
-    :ets.insert(state[:txs], {tx_hash, tx, tx_expiry})
-    :ets.insert(state[:digests], {tx_hash, tx_expiry})
-
-    {:reply, :ok, state}
-  end
-
-  @doc """
-  Gets a transaction from the mempool.
-  
-  ## Examples
-  
-  iex> GossipNode.Mempool.get_tx(mempool, <<1, 2, 3>>)
-  %{hash: <<1, 2, 3>>, tx: %{from: <<4, 5, 6>>, to: <<7, 8, 9>>, amount: 100, nonce: 1}, ttl: 10, fanout: 3}
-  """
-  @spec get_tx(pid(), tx_hash()) :: mempool_tx() | nil
-  def get_tx(pid, tx_hash) do
-    GenServer.call(pid, {:get_tx, tx_hash})
-  end
-
-  @doc """
-  Handles the get_tx request.
-  
-  ## Examples
-  
-  iex> GossipNode.Mempool.handle_call({:get_tx, <<1, 2, 3>>}, _from, %{txs: txs, digests: digests})
-  {:reply, %{hash: <<1, 2, 3>>, tx: %{from: <<4, 5, 6>>, to: <<7, 8, 9>>, amount: 100, nonce: 1}, ttl: 10, fanout: 3}, %{txs: txs, digests: digests}}
-  """
-  @spec handle_call({:get_tx, tx_hash()}, term(), term()) :: {:reply, mempool_tx() | nil, term()} | {:error, term()}
-  def handle_call({:get_tx, tx_hash}, _from, state) do
-    case :ets.lookup(state[:txs], tx_hash) do
-      [{^tx_hash, tx, _expiry}] -> {:reply, tx, state}
-      _ -> {:reply, nil, state}
-    end
+  @spec add_tx(pid(), tx_hash(), tx_payload(), keyword()) :: :ok | {:error, atom()}
+  def add_tx(pid, hash, tx, opts) do
+    GenServer.call(pid, {:add_tx, hash, tx, opts})
   end
 
   @doc """
@@ -486,185 +421,146 @@ defmodule GossipNode.Mempool do
   
   ## Examples
   
-  iex> GossipNode.Mempool.remove_tx(mempool, <<1, 2, 3>>)
+  iex> GossipNode.Mempool.remove_tx(pid, <<1, 2, 3>>)
   :ok
   """
-  @spec remove_tx(pid(), tx_hash()) :: :ok | {:error, term()}
-  def remove_tx(pid, tx_hash) do
-    GenServer.call(pid, {:remove_tx, tx_hash})
+  @spec remove_tx(pid(), tx_hash()) :: :ok | {:error, atom()}
+  def remove_tx(pid, hash) do
+    GenServer.call(pid, {:remove_tx, hash})
   end
 
   @doc """
-  Handles the remove_tx request.
+  Gets a transaction from the mempool.
   
   ## Examples
   
-  iex> GossipNode.Mempool.handle_call({:remove_tx, <<1, 2, 3>>}, _from, %{txs: txs, digests: digests})
-  {:reply, :ok, %{txs: txs, digests: digests}}
+  iex> GossipNode.Mempool.get_tx(pid, <<1, 2, 3>>)
+  %{hash: <<1, 2, 3>>, tx: %{from: <<4, 5, 6>>, to: <<7, 8, 9>>, amount: 100, nonce: 1}, timestamp: 1234567890, ttl: 10, fanout: 3}
   """
-  @spec handle_call({:remove_tx, tx_hash()}, term(), term()) :: {:reply, :ok, term()} | {:error, term()}
-  def handle_call({:remove_tx, tx_hash}, _from, state) do
-    :ets.delete(state[:txs], tx_hash)
-    :ets.delete(state[:digests], tx_hash)
-
-    {:reply, :ok, state}
+  @spec get_tx(pid(), tx_hash()) :: tx_entry() | nil
+  def get_tx(pid, hash) do
+    GenServer.call(pid, {:get_tx, hash})
   end
 
   @doc """
-  Iterates over all transactions in the mempool.
+  Gets all transactions from the mempool.
   
   ## Examples
   
-  iex> GossipNode.Mempool.iterate(mempool, fn tx -> IO.inspect(tx) end)
-  :ok
+  iex> GossipNode.Mempool.get_all_txs(pid)
+  [%{hash: <<1, 2, 3>>, tx: %{from: <<4, 5, 6>>, to: <<7, 8, 9>>, amount: 100, nonce: 1}, timestamp: 1234567890, ttl: 10, fanout: 3}]
   """
-  @spec iterate(pid(), (mempool_tx() -> term())) :: :ok | {:error, term()}
-  def iterate(pid, fun) do
-    GenServer.call(pid, {:iterate, fun})
+  @spec get_all_txs(pid()) :: list(tx_entry())
+  def get_all_txs(pid) do
+    GenServer.call(pid, :get_all_txs)
   end
 
   @doc """
-  Handles the iterate request.
-  
-  ## Examples
-  
-  iex> GossipNode.Mempool.handle_call({:iterate, fn tx -> IO.inspect(tx) end}, _from, %{txs: txs, digests: digests})
-  {:reply, :ok, %{txs: txs, digests: digests}}
+  Handles incoming messages.
   """
-  @spec handle_call({:iterate, (mempool_tx() -> term())}, term(), term()) :: {:reply, :ok, term()} | {:error, term()}
-  def handle_call({:iterate, fun}, _from, state) do
-    :ets.foldl(fun, nil, state[:txs])
-    {:reply, :ok, state}
+  @spec handle_call({:add_tx, tx_hash(), tx_payload(), keyword()}, from(), mempool_state()) :: {:reply, :ok, mempool_state()} | {:reply, {:error, atom()}, mempool_state()}
+  @spec handle_call({:remove_tx, tx_hash()}, from(), mempool_state()) :: {:reply, :ok, mempool_state()} | {:reply, {:error, atom()}, mempool_state()}
+  @spec handle_call({:get_tx, tx_hash()}, from(), mempool_state()) :: {:reply, tx_entry() | nil, mempool_state()}
+  @spec handle_call(:get_all_txs, from(), mempool_state()) :: {:reply, list(tx_entry()), mempool_state()}
+  def handle_call({:add_tx, hash, tx, opts}, _from, state) do
+    ttl = Keyword.get(opts, :ttl, 10)
+    fanout = Keyword.get(opts, :fanout, 3)
+    timestamp = System.system_time(:second)
+    entry = %{hash: hash, tx: tx, timestamp: timestamp, ttl: ttl, fanout: fanout}
+
+    if state.size >= state.capacity do
+      {:reply, {:error, :mempool_full}, state}
+    else
+      new_state = Map.put(state.transactions, hash, entry)
+      {:reply, :ok, %{state | transactions: new_state, size: state.size + 1}}
+    end
+  end
+
+  def handle_call({:remove_tx, hash}, _from, state) do
+    case Map.pop(state.transactions, hash) do
+      {new_transactions, _} ->
+        {:reply, :ok, %{state | transactions: new_transactions, size: state.size - 1}}
+      :error ->
+        {:reply, {:error, :tx_not_found}, state}
+    end
+  end
+
+  def handle_call({:get_tx, hash}, _from, state) do
+    {:reply, Map.get(state.transactions, hash), state}
+  end
+
+  def handle_call(:get_all_txs, _from, state) do
+    {:reply, Enum.values(state.transactions), state}
   end
 
   @doc """
-  Gets the digest of all transactions in the mempool.
-  
-  ## Examples
-  
-  iex> GossipNode.Mempool.get_digest(mempool)
-  [<<1, 2, 3>>, <<4, 5, 6>>]
+  Handles incoming info messages.
   """
-  @spec get_digest(pid()) :: list(tx_hash())
-  def get_digest(pid) do
-    GenServer.call(pid, :get_digest)
+  @spec handle_info(:timeout, mempool_state()) :: {:noreply, mempool_state()}
+  def handle_info(:timeout, state) do
+    now = System.system_time(:second)
+    expired = Enum.filter(state.transactions, fn {_, entry} ->
+      now - entry.timestamp > entry.ttl
+    end)
+
+    new_transactions = Enum.reduce(expired, state.transactions, fn {hash, _}, acc ->
+      Map.delete(acc, hash)
+    end)
+
+    {:noreply, %{state | transactions: new_transactions, size: Map.size(new_transactions)}}
   end
 
-  @doc """
-  Handles the get_digest request.
-  
-  ## Examples
-  
-  iex> GossipNode.Mempool.handle_call(:get_digest, _from, %{txs: txs, digests: digests})
-  {:reply, [<<1, 2, 3>>, <<4, 5, 6>>], %{txs: txs, digests: digests}}
-  """
-  @spec handle_call(:get_digest, term(), term()) :: {:reply, list(tx_hash()), term()} | {:error, term()}
-  def handle_call(:get_digest, _from, state) do
-    digest = :ets.foldl(fn {^tx_hash, _expiry}, acc -> [tx_hash | acc] end, [], state[:digests])
-    {:reply, digest, state}
-  end
-
-  @doc """
-  Handles the cleanup of expired transactions.
-  
-  ## Examples
-  
-  iex> GossipNode.Mempool.handle_info(:cleanup, %{txs: txs, digests: digests})
-  {:noreply, %{txs: txs, digests: digests}}
-  """
-  @spec handle_info(:cleanup, term()) :: {:noreply, term()} | {:error, term()}
-  def handle_info(:cleanup, state) do
-    current_time = System.system_time(:second)
-    expired_txs = :ets.foldl(fn {^tx_hash, _tx, expiry}, acc -> if expiry < current_time, do: [tx_hash | acc], else: acc end, [], state[:txs])
-
-    Enum.each(expired_txs, fn tx_hash -> :ets.delete(state[:txs], tx_hash); :ets.delete(state[:digests], tx_hash) end)
-
-    {:noreply, state}
-  end
-
-  @doc """
-  Starts the cleanup timer.
-  
-  ## Examples
-  
-  iex> GossipNode.Mempool.code_change(%{txs: txs, digests: digests}, :start_cleanup_timer, 1000)
-  {:ok, %{txs: txs, digests: digests}}
-  """
-  @spec code_change(term(), :start_cleanup_timer, term()) :: {:ok, term()} | {:error, term()}
-  def code_change(state, :start_cleanup_timer, interval) do
-    Process.send_after(self(), :cleanup, interval)
-    {:ok, state}
-  end
-
-  @doc """
-  Handles the code change request.
-  
-  ## Examples
-  
-  iex> GossipNode.Mempool.code_change(%{txs: txs, digests: digests}, :start_cleanup_timer, 1000)
-  {:ok, %{txs: txs, digests: digests}}
-  """
-  @spec code_change(term(), term(), term()) :: {:ok, term()} | {:error, term()}
-  def code_change(state, _msg, _args) do
-    {:ok, state}
-  end
+  def handle_info(_msg, state), do: {:noreply, state}
 end
 
 defmodule GossipNode.PeerRegistry do
   @moduledoc """
-  Peer registry for the GossipNode system.
-  Provides thread-safe operations for adding, removing, and querying peers.
-  
-  ## Features
-  - Thread-safe operations using ETS tables
-  - Peer validation and deduplication
-  - Peer lookup by ID
-  - Peer iteration and filtering
-  
-  ## Usage
-  
-  iex> {:ok, registry} = GossipNode.PeerRegistry.start_link()
-  iex> GossipNode.PeerRegistry.add_peer(registry, self())
-  iex> GossipNode.PeerRegistry.get_peer(registry, self())
-  iex> GossipNode.PeerRegistry.remove_peer(registry, self())
-  iex> GossipNode.PeerRegistry.iterate(registry, fn peer -> IO.inspect(peer) end)
+  GenServer-based peer registry for storing and managing peer information.
+  Provides functionality for adding, removing, and querying peers.
   """
 
   use GenServer
 
   @type peer_id :: pid() | binary()
-  @type timestamp :: non_neg_integer()
   @type peer_info :: %{
     required(:id) => peer_id(),
-    required(:timestamp) => timestamp(),
+    required(:address) => String.t(),
+    required(:port) => pos_integer(),
+    required(:last_seen) => non_neg_integer(),
     optional(:version) => binary()
   }
 
+  @type peer_registry_state :: %{
+    required(:peers) => map(peer_id(), peer_info()),
+    required(:size) => non_neg_integer(),
+    required(:capacity) => pos_integer()
+  }
+
   @doc """
-  Starts the PeerRegistry GenServer.
+  Starts the peer registry GenServer.
   
   ## Examples
   
-  iex> {:ok, registry} = GossipNode.PeerRegistry.start_link()
+  iex> {:ok, pid} = GossipNode.PeerRegistry.start_link(capacity: 1000)
   {:ok, #PID<0.123.0>}
   """
-  @spec start_link() :: {:ok, pid()} | {:error, term()}
-  def start_link() do
-    GenServer.start_link(__MODULE__, :ok, name: __MODULE__)
+  @spec start_link(keyword()) :: {:ok, pid()} | {:error, term()}
+  def start_link(opts) do
+    GenServer.start_link(__MODULE__, :ok, opts)
   end
 
   @doc """
-  Initializes the PeerRegistry GenServer.
+  Initializes the peer registry state.
   
   ## Examples
   
   iex> GossipNode.PeerRegistry.init(:ok)
-  {:ok, %{peers: #Reference<0.123456789.123456789>}}
+  %{peers: %{}, size: 0, capacity: 1000}
   """
-  @spec init(:ok) :: {:ok, term()} | {:error, term()}
+  @spec init(:ok) :: peer_registry_state()
   def init(:ok) do
-    peers = :ets.new(:gossip_node_peers, [:set, :named_table, {:read_concurrency, true}, {:write_concurrency, true}])
-    {:ok, %{peers: peers}}
+    capacity = Keyword.get(opts, :capacity, 1000)
+    %{peers: %{}, size: 0, capacity: capacity}
   end
 
   @doc """
@@ -672,56 +568,12 @@ defmodule GossipNode.PeerRegistry do
   
   ## Examples
   
-  iex> GossipNode.PeerRegistry.add_peer(registry, self())
+  iex> GossipNode.PeerRegistry.add_peer(pid, self(), "127.0.0.1", 8080, version: <<1, 2, 3>>)
   :ok
   """
-  @spec add_peer(pid(), peer_id()) :: :ok | {:error, term()}
-  def add_peer(pid, peer_id) do
-    GenServer.call(pid, {:add_peer, peer_id})
-  end
-
-  @doc """
-  Handles the add_peer request.
-  
-  ## Examples
-  
-  iex> GossipNode.PeerRegistry.handle_call({:add_peer, self()}, _from, %{peers: peers})
-  {:reply, :ok, %{peers: peers}}
-  """
-  @spec handle_call({:add_peer, peer_id()}, term(), term()) :: {:reply, :ok, term()} | {:error, term()}
-  def handle_call({:add_peer, peer_id}, _from, state) do
-    peer_info = %{id: peer_id, timestamp: System.system_time(:second)}
-    :ets.insert(state[:peers], {peer_id, peer_info})
-    {:reply, :ok, state}
-  end
-
-  @doc """
-  Gets a peer from the registry.
-  
-  ## Examples
-  
-  iex> GossipNode.PeerRegistry.get_peer(registry, self())
-  %{id: self(), timestamp: System.system_time(:second)}
-  """
-  @spec get_peer(pid(), peer_id()) :: peer_info() | nil
-  def get_peer(pid, peer_id) do
-    GenServer.call(pid, {:get_peer, peer_id})
-  end
-
-  @doc """
-  Handles the get_peer request.
-  
-  ## Examples
-  
-  iex> GossipNode.PeerRegistry.handle_call({:get_peer, self()}, _from, %{peers: peers})
-  {:reply, %{id: self(), timestamp: System.system_time(:second)}, %{peers: peers}}
-  """
-  @spec handle_call({:get_peer, peer_id()}, term(), term()) :: {:reply, peer_info() | nil, term()} | {:error, term()}
-  def handle_call({:get_peer, peer_id}, _from, state) do
-    case :ets.lookup(state[:peers], peer_id) do
-      [{^peer_id, peer_info}] -> {:reply, peer_info, state}
-      _ -> {:reply, nil, state}
-    end
+  @spec add_peer(pid(), peer_id(), String.t(), pos_integer(), keyword()) :: :ok | {:error, atom()}
+  def add_peer(pid, id, address, port, opts) do
+    GenServer.call(pid, {:add_peer, id, address, port, opts})
   end
 
   @doc """
@@ -729,468 +581,154 @@ defmodule GossipNode.PeerRegistry do
   
   ## Examples
   
-  iex> GossipNode.PeerRegistry.remove_peer(registry, self())
+  iex> GossipNode.PeerRegistry.remove_peer(pid, self())
   :ok
   """
-  @spec remove_peer(pid(), peer_id()) :: :ok | {:error, term()}
-  def remove_peer(pid, peer_id) do
-    GenServer.call(pid, {:remove_peer, peer_id})
+  @spec remove_peer(pid(), peer_id()) :: :ok | {:error, atom()}
+  def remove_peer(pid, id) do
+    GenServer.call(pid, {:remove_peer, id})
   end
 
   @doc """
-  Handles the remove_peer request.
+  Gets a peer from the registry.
   
   ## Examples
   
-  iex> GossipNode.PeerRegistry.handle_call({:remove_peer, self()}, _from, %{peers: peers})
-  {:reply, :ok, %{peers: peers}}
+  iex> GossipNode.PeerRegistry.get_peer(pid, self())
+  %{id: self(), address: "127.0.0.1", port: 8080, last_seen: 1234567890, version: <<1, 2, 3>>}
   """
-  @spec handle_call({:remove_peer, peer_id()}, term(), term()) :: {:reply, :ok, term()} | {:error, term()}
-  def handle_call({:remove_peer, peer_id}, _from, state) do
-    :ets.delete(state[:peers], peer_id)
-    {:reply, :ok, state}
+  @spec get_peer(pid(), peer_id()) :: peer_info() | nil
+  def get_peer(pid, id) do
+    GenServer.call(pid, {:get_peer, id})
   end
 
   @doc """
-  Iterates over all peers in the registry.
+  Gets all peers from the registry.
   
   ## Examples
   
-  iex> GossipNode.PeerRegistry.iterate(registry, fn peer -> IO.inspect(peer) end)
-  :ok
+  iex> GossipNode.PeerRegistry.get_all_peers(pid)
+  [%{id: self(), address: "127.0.0.1", port: 8080, last_seen: 1234567890, version: <<1, 2, 3>>}]
   """
-  @spec iterate(pid(), (peer_info() -> term())) :: :ok | {:error, term()}
-  def iterate(pid, fun) do
-    GenServer.call(pid, {:iterate, fun})
+  @spec get_all_peers(pid()) :: list(peer_info())
+  def get_all_peers(pid) do
+    GenServer.call(pid, :get_all_peers)
   end
 
   @doc """
-  Handles the iterate request.
-  
-  ## Examples
-  
-  iex> GossipNode.PeerRegistry.handle_call({:iterate, fn peer -> IO.inspect(peer) end}, _from, %{peers: peers})
-  {:reply, :ok, %{peers: peers}}
+  Handles incoming messages.
   """
-  @spec handle_call({:iterate, (peer_info() -> term())}, term(), term()) :: {:reply, :ok, term()} | {:error, term()}
-  def handle_call({:iterate, fun}, _from, state) do
-    :ets.foldl(fun, nil, state[:peers])
-    {:reply, :ok, state}
+  @spec handle_call({:add_peer, peer_id(), String.t(), pos_integer(), keyword()}, from(), peer_registry_state()) :: {:reply, :ok, peer_registry_state()} | {:reply, {:error, atom()}, peer_registry_state()}
+  @spec handle_call({:remove_peer, peer_id()}, from(), peer_registry_state()) :: {:reply, :ok, peer_registry_state()} | {:reply, {:error, atom()}, peer_registry_state()}
+  @spec handle_call({:get_peer, peer_id()}, from(), peer_registry_state()) :: {:reply, peer_info() | nil, peer_registry_state()}
+  @spec handle_call(:get_all_peers, from(), peer_registry_state()) :: {:reply, list(peer_info()), peer_registry_state()}
+  def handle_call({:add_peer, id, address, port, opts}, _from, state) do
+    version = Keyword.get(opts, :version, nil)
+    last_seen = System.system_time(:second)
+    peer = %{id: id, address: address, port: port, last_seen: last_seen, version: version}
+
+    if state.size >= state.capacity do
+      {:reply, {:error, :registry_full}, state}
+    else
+      new_state = Map.put(state.peers, id, peer)
+      {:reply, :ok, %{state | peers: new_state, size: state.size + 1}}
+    end
+  end
+
+  def handle_call({:remove_peer, id}, _from, state) do
+    case Map.pop(state.peers, id) do
+      {new_peers, _} ->
+        {:reply, :ok, %{state | peers: new_peers, size: state.size - 1}}
+      :error ->
+        {:reply, {:error, :peer_not_found}, state}
+    end
+  end
+
+  def handle_call({:get_peer, id}, _from, state) do
+    {:reply, Map.get(state.peers, id), state}
+  end
+
+  def handle_call(:get_all_peers, _from, state) do
+    {:reply, Enum.values(state.peers), state}
   end
 
   @doc """
-  Gets the list of all peers in the registry.
+  Handles incoming info messages.
+  """
+  @spec handle_info(:timeout, peer_registry_state()) :: {:noreply, peer_registry_state()}
+  def handle_info(:timeout, state) do
+    now = System.system_time(:second)
+    stale = Enum.filter(state.peers, fn {_, peer} ->
+      now - peer.last_seen > 300
+    end)
+
+    new_peers = Enum.reduce(stale, state.peers, fn {id, _}, acc ->
+      Map.delete(acc, id)
+    end)
+
+    {:noreply, %{state | peers: new_peers, size: Map.size(new_peers)}}
+  end
+
+  def handle_info(_msg, state), do: {:noreply, state}
+end
+
+defmodule GossipNode.Supervisor do
+  @moduledoc """
+  Supervisor for the GossipNode system.
+  Manages the lifecycle of the mempool and peer registry GenServers.
+  """
+
+  use Supervisor
+
+  @doc """
+  Starts the GossipNode supervisor.
   
   ## Examples
   
-  iex> GossipNode.PeerRegistry.get_peers(registry)
-  [self(), #PID<0.124.0>]
+  iex> GossipNode.Supervisor.start_link()
+  {:ok, #PID<0.123.0>}
   """
-  @spec get_peers(pid()) :: list(peer_id())
-  def get_peers(pid) do
-    GenServer.call(pid, :get_peers)
+  @spec start_link() :: {:ok, pid()} | {:error, term()}
+  def start_link() do
+    Supervisor.start_link(__MODULE__, :ok, name: __MODULE__)
   end
 
   @doc """
-  Handles the get_peers request.
+  Initializes the supervisor.
   
   ## Examples
   
-  iex> GossipNode.PeerRegistry.handle_call(:get_peers, _from, %{peers: peers})
-  {:reply, [self(), #PID<0.124.0>], %{peers: peers}}
+  iex> GossipNode.Supervisor.init(:ok)
+  {Supervisor, [
+    {GossipNode.Mempool, [capacity: 1000], restart: :temporary, shutdown: :brutal_kill},
+    {GossipNode.PeerRegistry, [capacity: 1000], restart: :temporary, shutdown: :brutal_kill}
+  ]}
   """
-  @spec handle_call(:get_peers, term(), term()) :: {:reply, list(peer_id()), term()} | {:error, term()}
-  def handle_call(:get_peers, _from, state) do
-    peers = :ets.foldl(fn {^peer_id, _peer_info}, acc -> [peer_id | acc] end, [], state[:peers])
-    {:reply, peers, state}
-  end
+  @spec init(:ok) :: {Supervisor, list(child_spec())}
+  def init(:ok) do
+    children = [
+      {GossipNode.Mempool, [capacity: 1000], restart: :temporary, shutdown: :brutal_kill},
+      {GossipNode.PeerRegistry, [capacity: 1000], restart: :temporary, shutdown: :brutal_kill}
+    ]
 
-  @doc """
-  Handles the cleanup of inactive peers.
-  
-  ## Examples
-  
-  iex> GossipNode.PeerRegistry.handle_info(:cleanup, %{peers: peers})
-  {:noreply, %{peers: peers}}
-  """
-  @spec handle_info(:cleanup, term()) :: {:noreply, term()} | {:error, term()}
-  def handle_info(:cleanup, state) do
-    current_time = System.system_time(:second)
-    inactive_peers = :ets.foldl(fn {^peer_id, peer_info}, acc -> if peer_info[:timestamp] < current_time - 300, do: [peer_id | acc], else: acc end, [], state[:peers])
-
-    Enum.each(inactive_peers, fn peer_id -> :ets.delete(state[:peers], peer_id) end)
-
-    {:noreply, state}
-  end
-
-  @doc """
-  Starts the cleanup timer.
-  
-  ## Examples
-  
-  iex> GossipNode.PeerRegistry.code_change(%{peers: peers}, :start_cleanup_timer, 1000)
-  {:ok, %{peers: peers}}
-  """
-  @spec code_change(term(), :start_cleanup_timer, term()) :: {:ok, term()} | {:error, term()}
-  def code_change(state, :start_cleanup_timer, interval) do
-    Process.send_after(self(), :cleanup, interval)
-    {:ok, state}
-  end
-
-  @doc """
-  Handles the code change request.
-  
-  ## Examples
-  
-  iex> GossipNode.PeerRegistry.code_change(%{peers: peers}, :start_cleanup_timer, 1000)
-  {:ok, %{peers: peers}}
-  """
-  @spec code_change(term(), term(), term()) :: {:ok, term()} | {:error, term()}
-  def code_change(state, _msg, _args) do
-    {:ok, state}
+    Supervisor.init(children, strategy: :one_for_one)
   end
 end
 
-defmodule GossipNode.Gossip do
+defmodule GossipNode.Application do
   @moduledoc """
-  Gossip protocol implementation for the GossipNode system.
-  Provides peer-to-peer transaction and block propagation.
-  
-  ## Features
-  - Transaction and block propagation
-  - Peer discovery and maintenance
-  - Anti-entropy through digest exchange
-  - Transaction and block request/response
-  
-  ## Usage
-  
-  iex> {:ok, gossip} = GossipNode.Gossip.start_link(mempool, registry)
-  iex> GossipNode.Gossip.broadcast_tx(gossip, %{hash: <<1, 2, 3>>, tx: %{from: <<4, 5, 6>>, to: <<7, 8, 9>>, amount: 100, nonce: 1}, ttl: 10, fanout: 3})
-  iex> GossipNode.Gossip.broadcast_block(gossip, %{hash: <<1, 2, 3>>, transactions: [tx1, tx2], timestamp: System.system_time(:second)})
-  iex> GossipNode.Gossip.request_txs(gossip, [<<1, 2, 3>>, <<4, 5, 6>>])
-  iex> GossipNode.Gossip.request_blocks(gossip, [<<1, 2, 3>>, <<4, 5, 6>>])
+  Application for the GossipNode system.
   """
 
-  use GenServer
+  use Application
 
-  @type tx_hash :: binary()
-  @type block_hash :: binary()
-  @type peer_id :: pid() | binary()
-  @type timestamp :: non_neg_integer()
-  @type ttl :: pos_integer()
-  @type fanout :: pos_integer()
-  @type tx_payload :: %{
-    required(:from) => binary(),
-    required(:to) => binary(),
-    required(:amount) => non_neg_integer(),
-    required(:nonce) => non_neg_integer(),
-    optional(:signature) => binary(),
-    optional(:data) => binary(),
-    optional(:gas_limit) => non_neg_integer(),
-    optional(:gas_price) => non_neg_integer()
-  }
-  @type gossip_tx :: %{
-    required(:hash) => tx_hash(),
-    required(:tx) => tx_payload(),
-    required(:ttl) => ttl(),
-    required(:fanout) => fanout(),
-    optional(:sender) => peer_id(),
-    optional(:timestamp) => timestamp(),
-    optional(:chain_id) => binary()
-  }
-  @type gossip_block :: %{
-    required(:hash) => block_hash(),
-    required(:transactions) => list(gossip_tx()),
-    required(:timestamp) => timestamp(),
-    optional(:previous_hash) => block_hash(),
-    optional(:height) => non_neg_integer(),
-    optional(:chain_id) => binary()
-  }
+  @impl true
+  def start(_type, _args) do
+    children = [
+      GossipNode.Supervisor
+    ]
 
-  @doc """
-  Starts the Gossip GenServer.
-  
-  ## Examples
-  
-  iex> {:ok, gossip} = GossipNode.Gossip.start_link(mempool, registry)
-  {:ok, #PID<0.123.0>}
-  """
-  @spec start_link(pid(), pid()) :: {:ok, pid()} | {:error, term()}
-  def start_link(mempool, registry) do
-    GenServer.start_link(__MODULE__, {mempool, registry}, name: __MODULE__)
-  end
-
-  @doc """
-  Initializes the Gossip GenServer.
-  
-  ## Examples
-  
-  iex> GossipNode.Gossip.init({mempool, registry})
-  {:ok, %{mempool: mempool, registry: registry}}
-  """
-  @spec init({pid(), pid()}) :: {:ok, term()} | {:error, term()}
-  def init({mempool, registry}) do
-    {:ok, %{mempool: mempool, registry: registry}}
-  end
-
-  @doc """
-  Broadcasts a transaction to the network.
-  
-  ## Examples
-  
-  iex> GossipNode.Gossip.broadcast_tx(gossip, %{hash: <<1, 2, 3>>, tx: %{from: <<4, 5, 6>>, to: <<7, 8, 9>>, amount: 100, nonce: 1}, ttl: 10, fanout: 3})
-  :ok
-  """
-  @spec broadcast_tx(pid(), gossip_tx()) :: :ok | {:error, term()}
-  def broadcast_tx(pid, tx) do
-    GenServer.call(pid, {:broadcast_tx, tx})
-  end
-
-  @doc """
-  Handles the broadcast_tx request.
-  
-  ## Examples
-  
-  iex> GossipNode.Gossip.handle_call({:broadcast_tx, %{hash: <<1, 2, 3>>, tx: %{from: <<4, 5, 6>>, to: <<7, 8, 9>>, amount: 100, nonce: 1}, ttl: 10, fanout: 3}}, _from, %{mempool: mempool, registry: registry})
-  {:reply, :ok, %{mempool: mempool, registry: registry}}
-  """
-  @spec handle_call({:broadcast_tx, gossip_tx()}, term(), term()) :: {:reply, :ok, term()} | {:error, term()}
-  def handle_call({:broadcast_tx, tx}, _from, state) do
-    GossipNode.Mempool.add_tx(state[:mempool], tx)
-    peers = GossipNode.PeerRegistry.get_peers(state[:registry])
-    Enum.each(peers, fn peer -> send(peer, {:gossip_tx, tx}) end)
-    {:reply, :ok, state}
-  end
-
-  @doc """
-  Broadcasts a block to the network.
-  
-  ## Examples
-  
-  iex> GossipNode.Gossip.broadcast_block(gossip, %{hash: <<1, 2, 3>>, transactions: [tx1, tx2], timestamp: System.system_time(:second)})
-  :ok
-  """
-  @spec broadcast_block(pid(), gossip_block()) :: :ok | {:error, term()}
-  def broadcast_block(pid, block) do
-    GenServer.call(pid, {:broadcast_block, block})
-  end
-
-  @doc """
-  Handles the broadcast_block request.
-  
-  ## Examples
-  
-  iex> GossipNode.Gossip.handle_call({:broadcast_block, %{hash: <<1, 2, 3>>, transactions: [tx1, tx2], timestamp: System.system_time(:second)}}, _from, %{mempool: mempool, registry: registry})
-  {:reply, :ok, %{mempool: mempool, registry: registry}}
-  """
-  @spec handle_call({:broadcast_block, gossip_block()}, term(), term()) :: {:reply, :ok, term()} | {:error, term()}
-  def handle_call({:broadcast_block, block}, _from, state) do
-    Enum.each(block[:transactions], fn tx -> GossipNode.Mempool.add_tx(state[:mempool], tx) end)
-    peers = GossipNode.PeerRegistry.get_peers(state[:registry])
-    Enum.each(peers, fn peer -> send(peer, {:gossip_block, block}) end)
-    {:reply, :ok, state}
-  end
-
-  @doc """
-  Requests transactions from the network.
-  
-  ## Examples
-  
-  iex> GossipNode.Gossip.request_txs(gossip, [<<1, 2, 3>>, <<4, 5, 6>>])
-  :ok
-  """
-  @spec request_txs(pid(), list(tx_hash())) :: :ok | {:error, term()}
-  def request_txs(pid, tx_hashes) do
-    GenServer.call(pid, {:request_txs, tx_hashes})
-  end
-
-  @doc """
-  Handles the request_txs request.
-  
-  ## Examples
-  
-  iex> GossipNode.Gossip.handle_call({:request_txs, [<<1, 2, 3>>, <<4, 5, 6>>]}, _from, %{mempool: mempool, registry: registry})
-  {:reply, :ok, %{mempool: mempool, registry: registry}}
-  """
-  @spec handle_call({:request_txs, list(tx_hash())}, term(), term()) :: {:reply, :ok, term()} | {:error, term()}
-  def handle_call({:request_txs, tx_hashes}, _from, state) do
-    peers = GossipNode.PeerRegistry.get_peers(state[:registry])
-    Enum.each(peers, fn peer -> send(peer, {:request_txs, tx_hashes}) end)
-    {:reply, :ok, state}
-  end
-
-  @doc """
-  Requests blocks from the network.
-  
-  ## Examples
-  
-  iex> GossipNode.Gossip.request_blocks(gossip, [<<1, 2, 3>>, <<4, 5, 6>>])
-  :ok
-  """
-  @spec request_blocks(pid(), list(block_hash())) :: :ok | {:error, term()}
-  def request_blocks(pid, block_hashes) do
-    GenServer.call(pid, {:request_blocks, block_hashes})
-  end
-
-  @doc """
-  Handles the request_blocks request.
-  
-  ## Examples
-  
-  iex> GossipNode.Gossip.handle_call({:request_blocks, [<<1, 2, 3>>, <<4, 5, 6>>]}, _from, %{mempool: mempool, registry: registry})
-  {:reply, :ok, %{mempool: mempool, registry: registry}}
-  """
-  @spec handle_call({:request_blocks, list(block_hash())}, term(), term()) :: {:reply, :ok, term()} | {:error, term()}
-  def handle_call({:request_blocks, block_hashes}, _from, state) do
-    peers = GossipNode.PeerRegistry.get_peers(state[:registry])
-    Enum.each(peers, fn peer -> send(peer, {:request_blocks, block_hashes}) end)
-    {:reply, :ok, state}
-  end
-
-  @doc """
-  Handles incoming gossip messages.
-  
-  ## Examples
-  
-  iex> GossipNode.Gossip.handle_info({:gossip_tx, %{hash: <<1, 2, 3>>, tx: %{from: <<4, 5, 6>>, to: <<7, 8, 9>>, amount: 100, nonce: 1}, ttl: 10, fanout: 3}}, %{mempool: mempool, registry: registry})
-  {:noreply, %{mempool: mempool, registry: registry}}
-  """
-  @spec handle_info({:gossip_tx, gossip_tx()}, term()) :: {:noreply, term()} | {:error, term()}
-  def handle_info({:gossip_tx, tx}, state) do
-    GossipNode.Mempool.add_tx(state[:mempool], tx)
-    {:noreply, state}
-  end
-
-  @doc """
-  Handles incoming gossip messages.
-  
-  ## Examples
-  
-  iex> GossipNode.Gossip.handle_info({:gossip_block, %{hash: <<1, 2, 3>>, transactions: [tx1, tx2], timestamp: System.system_time(:second)}}, %{mempool: mempool, registry: registry})
-  {:noreply, %{mempool: mempool, registry: registry}}
-  """
-  @spec handle_info({:gossip_block, gossip_block()}, term()) :: {:noreply, term()} | {:error, term()}
-  def handle_info({:gossip_block, block}, state) do
-    Enum.each(block[:transactions], fn tx -> GossipNode.Mempool.add_tx(state[:mempool], tx) end)
-    {:noreply, state}
-  end
-
-  @doc """
-  Handles incoming gossip messages.
-  
-  ## Examples
-  
-  iex> GossipNode.Gossip.handle_info({:request_txs, [<<1, 2, 3>>, <<4, 5, 6>>]}, %{mempool: mempool, registry: registry})
-  {:noreply, %{mempool: mempool, registry: registry}}
-  """
-  @spec handle_info({:request_txs, list(tx_hash())}, term()) :: {:noreply, term()} | {:error, term()}
-  def handle_info({:request_txs, tx_hashes}, state) do
-    txs = Enum.map(tx_hashes, fn tx_hash -> GossipNode.Mempool.get_tx(state[:mempool], tx_hash) end)
-    send(sender(), {:response_txs, txs})
-    {:noreply, state}
-  end
-
-  @doc """
-  Handles incoming gossip messages.
-  
-  ## Examples
-  
-  iex> GossipNode.Gossip.handle_info({:request_blocks, [<<1, 2, 3>>, <<4, 5, 6>>]}, %{mempool: mempool, registry: registry})
-  {:noreply, %{mempool: mempool, registry: registry}}
-  """
-  @spec handle_info({:request_blocks, list(block_hash())}, term()) :: {:noreply, term()} | {:error, term()}
-  def handle_info({:request_blocks, block_hashes}, state) do
-    blocks = Enum.map(block_hashes, fn block_hash -> GossipNode.Mempool.get_block(state[:mempool], block_hash) end)
-    send(sender(), {:response_blocks, blocks})
-    {:noreply, state}
-  end
-
-  @doc """
-  Handles incoming gossip messages.
-  
-  ## Examples
-  
-  iex> GossipNode.Gossip.handle_info({:response_txs, [tx1, tx2]}, %{mempool: mempool, registry: registry})
-  {:noreply, %{mempool: mempool, registry: registry}}
-  """
-  @spec handle_info({:response_txs, list(gossip_tx())}, term()) :: {:noreply, term()} | {:error, term()}
-  def handle_info({:response_txs, txs}, state) do
-    Enum.each(txs, fn tx -> GossipNode.Mempool.add_tx(state[:mempool], tx) end)
-    {:noreply, state}
-  end
-
-  @doc """
-  Handles incoming gossip messages.
-  
-  ## Examples
-  
-  iex> GossipNode.Gossip.handle_info({:response_blocks, [block1, block2]}, %{mempool: mempool, registry: registry})
-  {:noreply, %{mempool: mempool, registry: registry}}
-  """
-  @spec handle_info({:response_blocks, list(gossip_block())}, term()) :: {:noreply, term()} | {:error, term()}
-  def handle_info({:response_blocks, blocks}, state) do
-    Enum.each(blocks, fn block -> Enum.each(block[:transactions], fn tx -> GossipNode.Mempool.add_tx(state[:mempool], tx) end) end)
-    {:noreply, state}
-  end
-
-  @doc """
-  Handles the anti-entropy process.
-  
-  ## Examples
-  
-  iex> GossipNode.Gossip.handle_info(:anti_entropy, %{mempool: mempool, registry: registry})
-  {:noreply, %{mempool: mempool, registry: registry}}
-  """
-  @spec handle_info(:anti_entropy, term()) :: {:noreply, term()} | {:error, term()}
-  def handle_info(:anti_entropy, state) do
-    digest = GossipNode.Mempool.get_digest(state[:mempool])
-    peers = GossipNode.PeerRegistry.get_peers(state[:registry])
-    Enum.each(peers, fn peer -> send(peer, {:digest, digest}) end)
-    {:noreply, state}
-  end
-
-  @doc """
-  Handles incoming digest messages.
-  
-  ## Examples
-  
-  iex> GossipNode.Gossip.handle_info({:digest, [<<1, 2, 3>>, <<4, 5, 6>>]}, %{mempool: mempool, registry: registry})
-  {:noreply, %{mempool: mempool, registry: registry}}
-  """
-  @spec handle_info({:digest, list(tx_hash())}, term()) :: {:noreply, term()} | {:error, term()}
-  def handle_info({:digest, remote_digest}, state) do
-    local_digest = GossipNode.Mempool.get_digest(state[:mempool])
-    missing_txs = Enum.reject(remote_digest, fn tx_hash -> Enum.member?(local_digest, tx_hash) end)
-    if not Enum.empty?(missing_txs) do
-      send(sender(), {:request_txs, missing_txs})
-    end
-    {:noreply, state}
-  end
-
-  @doc """
-  Starts the anti-entropy timer.
-  
-  ## Examples
-  
-  iex> GossipNode.Gossip.code_change(%{mempool: mempool, registry: registry}, :start_anti_entropy_timer, 1000)
-  {:ok, %{mempool: mempool, registry: registry}}
-  """
-  @spec code_change(term(), :start_anti_entropy_timer, term()) :: {:ok, term()} | {:error, term()}
-  def code_change(state, :start_anti_entropy_timer, interval) do
-    Process.send_after(self(), :anti_entropy, interval)
-    {:ok, state}
-  end
-
-  @doc """
-  Handles the code change request.
-  
-  ## Examples
-  
-  iex> GossipNode.Gossip.code_change(%{mempool: mempool, registry: registry}, :start_anti_entropy_timer, 1000)
-  {:ok, %{mempool: mempool, registry: registry}}
-  """
-  @spec code_change(term(), term(), term()) :: {:ok, term()} | {:error, term()}
-  def code_change(state, _msg, _args) do
-    {:ok, state}
+    opts = [strategy: :one_for_one, name: GossipNode.Supervisor]
+    Supervisor.start_link(children, opts)
   end
 end
